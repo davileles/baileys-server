@@ -197,7 +197,7 @@ import { casarDesejosComOferta, MODO_DESEJOS } from './matching-desejos.js';
 // link wa.me com mensagem pronta). Ver cabecalho de inclusao-cdv.js.
 import { iniciarInclusaoCdv, observarInclusaoCdv, estadoInclusaoCdv, configurarInclusaoCdv, retomarInclusaoCdv,
          pausarInclusaoCdv, removerDaFilaInclusaoCdv, reiniciarConversaInclusaoCdv, configInclusaoCdv,
-         agendarBoasVindasCdv, textoBoasVindasCdv, avisarBalcaoAprovadoCdv, avisarBalcaoRemovidoCdv } from './inclusao-cdv.js';
+         agendarBoasVindasCdv, textoBoasVindasCdv, nomeProdutoBoasVindas, avisarBalcaoAprovadoCdv, avisarBalcaoRemovidoCdv } from './inclusao-cdv.js';
 // Avisos de preco no privado para clientes do Tica Promos (pagina /avisos/ do
 // tica-site). Numero exclusivo aviso-*; ver cabecalho de avisos-preco.js.
 import { iniciarAvisosPreco, carregarAvisosPreco, observarMensagemAvisos, previaDoLink as avisosPrevia,
@@ -27053,15 +27053,29 @@ function extrairNome(payload) {
   return primeiro.charAt(0).toLocaleUpperCase('pt-BR') + primeiro.slice(1).toLocaleLowerCase('pt-BR');
 }
 
+// Repasse do proxy (desde 28/11/2026): a regra "CDV - Assinaturas e acessos" da
+// Hubla (todos os produtos e ofertas) chega ao painel-cdv, que repassa aqui o
+// acesso concedido e a assinatura ativada, com o produto/oferta que ele achou.
+// Mesmo tratamento do /webhook/hubla; a regra antiga "Boas vindas - CDV Premium"
+// pode continuar ligada (a trava de 24 h por telefone evita a mensagem em dobro).
+app.post('/webhook/hubla/repasse', async (req, res) => {
+  if (!_inclAutorizado(req, res)) return;
+  return tratarWebhookHubla(req, res, { repasse: true });
+});
+
 app.post('/webhook/hubla', async (req, res) => {
+  const tokenRecebido = req.headers['x-hubla-token'];
+  const tokenEsperado = process.env.HUBLA_TOKEN;
+  if (!tokenEsperado) { console.error('[Hubla] HUBLA_TOKEN não configurado'); return res.status(500).json({ error: 'Configuração interna ausente' }); }
+  if (!tokenRecebido || tokenRecebido !== tokenEsperado) { console.warn('[Hubla] Token inválido'); return res.status(401).json({ error: 'Token inválido' }); }
+  return tratarWebhookHubla(req, res, { repasse: false });
+});
+
+async function tratarWebhookHubla(req, res, { repasse }) {
   try {
-    const tokenRecebido = req.headers['x-hubla-token'];
-    const tokenEsperado = process.env.HUBLA_TOKEN;
-    if (!tokenEsperado) { console.error('[Hubla] HUBLA_TOKEN não configurado'); return res.status(500).json({ error: 'Configuração interna ausente' }); }
-    if (!tokenRecebido || tokenRecebido !== tokenEsperado) { console.warn('[Hubla] Token inválido'); return res.status(401).json({ error: 'Token inválido' }); }
     const payload = req.body;
     const tipo = payload?.type;
-    console.log(`[Hubla] Evento: ${tipo}`);
+    console.log(`[Hubla] Evento${repasse ? ' (repasse do proxy)' : ''}: ${tipo}`);
     // Gatilho: customer.member_added OU subscription.activated (assinatura nova ou
     // reativada). Desde 28/11/2026: a Hubla nem sempre manda member_added — em 28/11
     // a volta de um ex-membro (oferta "membros antigos") chegou so com
@@ -27082,10 +27096,16 @@ app.post('/webhook/hubla', async (req, res) => {
       const ev = payload.event || {};
       const nomesOferta = [].concat(ev.products || [ev.product || {}]).flatMap(p => [p?.name, ...((p?.offers || []).map(o => o?.name))]);
       const premium = nomesOferta.some(n => /premium/i.test(String(n || '')));
-      const r = agendarBoasVindasCdv({ telefone, nome, premium });
+      const cdv = payload.cdv || {};
+      const p0 = [].concat(ev.products || [ev.product || {}])[0] || {};
+      const produto = nomeProdutoBoasVindas({ produtoNome: cdv.produtoNome || p0.name || '',
+        ofertaNome: cdv.ofertaNome || ((p0.offers || [])[0] || {}).name || '', premium });
+      const r = agendarBoasVindasCdv({ telefone, nome, premium, produto });
       console.log(`[Hubla] Boas-vindas de ${nome} pela inclusao do CDV: ${r.agendada ? 'agendada' : r.repetida ? 'ja enviada nas ultimas 24 h' : r.jaNaFila ? 'ja na fila' : (r.erro || 'nao agendada')}`);
       if (r.ok) return res.status(200).json({ status: r.agendada ? 'agendado' : 'ignorado', para: nome });
     }
+    // O repasse traz todos os produtos: o envio direto (sem conferir direito a grupo) não vale para ele.
+    if (repasse) return res.status(200).json({ status: 'ignorado', motivo: 'inclusao desligada' });
     const numeroFormatado = formatarNumero(telefone);
     console.log(`[Hubla] Enviando boas-vindas para ${nome} (${numeroFormatado})`);
     if (!conectado || !sock) { const ok = await aguardarSock(); if (!ok) return res.status(503).json({ error: 'WhatsApp não conectado' }); }
@@ -27099,7 +27119,7 @@ app.post('/webhook/hubla', async (req, res) => {
     console.log(`[Hubla] ✅ Enviado para ${nome}`);
     return res.status(200).json({ status: 'enviado', para: nome });
   } catch (err) { console.error('[Hubla] Erro:', err); return res.status(500).json({ error: 'Erro interno' }); }
-});
+}
 
 
 // Cura cirurgica de UM contato: use quando o cliente relata "Aguardando

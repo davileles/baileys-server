@@ -667,15 +667,33 @@ async function enfileirar(conv, ufs) {
 // segunda mensagem, os grupos: link de convite para quem nunca foi removido,
 // inclusão pela fila (com SIM depois de salvar o número) para quem um admin
 // removeu (o link não abre para essa pessoa), grupos por estado perguntados ao
-// Premium, Balcão só com o formulário. Sem direito a grupo ainda: tenta de novo
-// em 10 min e, se seguir sem, manda só a boas-vindas com a frase do fluxo.
+// Premium, Balcão só com o formulário. Sem direito a grupo: confere de novo em
+// 10 e 30 min e, se seguir sem, não manda nada (desde 28/11/2026).
 const BV_ATRASO_MS = 2 * MS_MIN;
 const BV_RETENTATIVA_MS = 10 * MS_MIN;
 const LINK_AREA_MEMBROS = 'https://app.hub.la/m/5aPVHUjfhTa79XR2bWqC';
 
-export function textoBoasVindasCdv(nome, premium) {
+// Nome do que a pessoa comprou, para a 1ª linha da boas-vindas (28/11/2026,
+// decisão do Davi: texto padrão, só o nome do produto muda). Usa a oferta e o
+// produto do evento da Hubla, sem o "(...)" e o " - @davileles" dos nomes:
+// "Clube do Viajante (Premium)" → Clube do Viajante Premium; oferta "Escola do
+// Viajante" → Escola do Viajante; combo Clube + Escola → os dois.
+export function nomeProdutoBoasVindas({ produtoNome = '', ofertaNome = '', premium = false } = {}) {
+  const limpo = s => String(s || '').replace(/\s+-\s+@\S+/g, '').replace(/\s*\([^)]*\)/g, '').replace(/\s+/g, ' ').trim();
+  const tudo = (String(ofertaNome) + ' ' + String(produtoNome)).toLowerCase();
+  const clube = /clube/.test(tudo), escola = /escola/.test(tudo);
+  if (/premium/.test(tudo) || premium) return 'Clube do Viajante Premium';
+  if (clube && escola && /combo|\+| e /.test(String(ofertaNome).toLowerCase())) return 'Clube do Viajante e na Escola do Viajante';
+  if (escola) return 'Escola do Viajante';
+  if (clube) return 'Clube do Viajante';
+  return limpo(produtoNome) || limpo(ofertaNome) || 'Clube do Viajante';
+}
+
+export function textoBoasVindasCdv(nome, premium, produto) {
   const n = primeiroNome(nome);
-  return 'Olá' + (n ? ', ' + n : '') + '! Que alegria ter você no *Clube do Viajante' + (premium ? ' Premium' : '') + '*! ✈️\n\n'
+  const nomeProd = produto || ('Clube do Viajante' + (premium ? ' Premium' : ''));
+  const artigo = /^(escola|comunidade|consultoria)/i.test(nomeProd) ? 'na' : 'no';
+  return 'Olá' + (n ? ', ' + n : '') + '! Que alegria ter você ' + artigo + ' *' + nomeProd + '*! ✈️\n\n'
     + 'A partir de agora você tem acesso aos nossos conteúdos, grupos e oportunidades para acumular e usar melhor seus pontos e milhas.\n\n'
     + 'Meu conselho para o *primeiro passo*: entre na área de membros e *assista*, pelo menos, ao *módulo de boas-vindas*. '
     + 'Lá eu explico como aproveitar os conteúdos, como funcionam os grupos, onde encontrar cada informação e quais são os próximos passos.\n\n'
@@ -686,7 +704,7 @@ export function textoBoasVindasCdv(nome, premium) {
     + 'Davi Leles';
 }
 
-export function agendarBoasVindasCdv({ telefone, nome, premium }) {
+export function agendarBoasVindasCdv({ telefone, nome, premium, produto }) {
   const e = E();
   let tel = String(telefone || '').replace(/\D/g, '');
   if (tel.length <= 11) tel = '55' + tel;
@@ -695,7 +713,7 @@ export function agendarBoasVindasCdv({ telefone, nome, premium }) {
   e.bvEnviadas = e.bvEnviadas || {};
   if (Date.now() - (e.bvEnviadas[tel] || 0) < 24 * MS_H) return { ok: true, repetida: true };
   if (e.boasVindas.some(b => b.telefone === tel)) return { ok: true, jaNaFila: true };
-  e.boasVindas.push({ telefone: tel, nome: nome || '', premium: !!premium, quando: Date.now() + BV_ATRASO_MS, tentativas: 0 });
+  e.boasVindas.push({ telefone: tel, nome: nome || '', premium: !!premium, produto: produto || '', quando: Date.now() + BV_ATRASO_MS, tentativas: 0 });
   gravar();
   return { ok: true, agendada: true };
 }
@@ -706,6 +724,21 @@ async function processarBoasVindas() {
   const i = fila.findIndex(b => b.quando <= Date.now());
   if (i < 0) return;
   const b = fila[i];
+  // Direito a grupo primeiro (28/11/2026): a boas-vindas agora chega de todos os
+  // produtos da Hubla e só sai para quem tem direito a algum grupo do CDV. O
+  // proxy pode levar alguns minutos para gravar a assinatura: confere de novo
+  // em 10 e em 30 min; sem direito depois disso, a pessoa não recebe nada.
+  let d = null;
+  try { d = await _d.proxy('/cdv/inclusao/consultar', { telefone: b.telefone }); } catch (err) { console.warn('[INCLUSAO] Boas-vindas: consulta falhou: ' + err.message); }
+  const temDireito = !!(d && (d.grupos || []).some(g => g.direito));
+  if (!temDireito) {
+    b.semDireito = (b.semDireito || 0) + 1;
+    if (b.semDireito < 3) { b.quando = Date.now() + (b.semDireito === 1 ? BV_RETENTATIVA_MS : 20 * MS_MIN); gravar(); return; }
+    fila.splice(i, 1);
+    console.log('[INCLUSAO] Boas-vindas não enviada: ' + b.telefone.slice(-4) + ' sem direito a grupo do CDV (' + (b.produto || 'produto não informado') + ')');
+    gravar();
+    return;
+  }
   const jid = await _d.jidDoTelefone(b.telefone);
   const conta = contaParaSaida(jid, b.telefone);
   if (!conta) {
@@ -715,31 +748,20 @@ async function processarBoasVindas() {
     fila.splice(i, 1);
     try {
       const num = numeroDosGrupos();
-      await _d.enviarPrincipal(b.telefone, textoBoasVindasCdv(b.nome, b.premium) + '\n\nPara entrar nos grupos, chame o nosso número dos grupos'
+      await _d.enviarPrincipal(b.telefone, textoBoasVindasCdv(b.nome, b.premium, b.produto) + '\n\nPara entrar nos grupos, chame o nosso número dos grupos'
         + (num ? ' (' + num + ')' : '') + ' e mande: *Quero entrar nos grupos do Clube do Viajante*');
     } catch (err) { console.warn('[INCLUSAO] Boas-vindas pela principal falhou: ' + err.message); }
     (e.bvEnviadas || (e.bvEnviadas = {}))[b.telefone] = Date.now();
     gravar();
     return;
   }
-  let d = null;
-  try { d = await _d.proxy('/cdv/inclusao/consultar', { telefone: b.telefone }); } catch (err) { console.warn('[INCLUSAO] Boas-vindas: consulta falhou: ' + err.message); }
-  const temDireito = !!(d && (d.grupos || []).some(g => g.direito));
-  if (!temDireito && b.tentativas === 0) { b.tentativas = 1; b.quando = Date.now() + BV_RETENTATIVA_MS; gravar(); return; }
   fila.splice(i, 1);
   (e.bvEnviadas || (e.bvEnviadas = {}))[b.telefone] = Date.now();
   const conv = { jid, conta, telefone: b.telefone, nome: (d && d.nome) || b.nome || '', etapa: 'boas_vindas', tentativas: 0,
     criadoEm: Date.now(), atualizadoEm: Date.now(), origem: 'boas-vindas' };
   e.conversas[jid] = conv;
-  await responder(conv, textoBoasVindasCdv(b.nome || conv.nome, b.premium), 'boas-vindas');
+  await responder(conv, textoBoasVindasCdv(b.nome || conv.nome, b.premium, b.produto), 'boas-vindas');
   registrar(conv, 'boas_vindas');
-  if (!temDireito) {
-    await new Promise(r => setTimeout(r, 4000));
-    await responder(conv, 'Assim que o seu acesso aos grupos estiver liberado, é só me mandar aqui: *Quero entrar nos grupos do Clube do Viajante*', 'boas-vindas');
-    conv.etapa = 'fim';
-    gravar();
-    return;
-  }
   const comDireito = d.grupos.filter(g => g.direito);
   const balcao = comDireito.find(g => g.balcao) || null;
   const liberados = comDireito.filter(g => !g.balcao || g.verificado);
