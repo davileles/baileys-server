@@ -291,7 +291,7 @@ function rotearPorCadastro(apelido, sock, msg, jid, texto) {
     e.menuCdv[jid] = { em: Date.now(), vistoEm: Date.now(), nome: cli.nome };
     for (const [j, x] of Object.entries(e.menuCdv)) if (Date.now() - (x.vistoEm || 0) > 7 * 24 * MS_H) delete e.menuCdv[j];
     gravar();
-    try { await _d.enviar(apelido, jid, textoMenuCdv(cli.nome)); }
+    try { await _d.enviar(apelido, jid, textoMenuCdv(cli.nome), { tipo: 'inclusao-cdv', nome: cli.nome || '' }); }
     catch (err) { console.warn('[INCLUSAO] Menu não saiu para ' + cli.telefone + ': ' + err.message); }
     E().historico.push({ em: new Date().toISOString(), telefone: cli.telefone, evento: 'menu', detalhe: null });
   })().catch(err => console.warn('[INCLUSAO] Roteamento: ' + err.message));
@@ -305,8 +305,10 @@ function marcarPosCdv(conv) {
   const d8 = String(conv.telefone || '').slice(-8);
   if (d8) e.posCdv['t:' + d8] = Date.now();
 }
-async function responder(conv, texto) {
-  try { await _d.enviar(conv.conta, conv.jid, texto); conv.ultimaRespostaEm = Date.now(); marcarPosCdv(conv); gravar(); }
+// tipo: o que vai no log de disparos (disparos-pessoas.js). Padrão = conversa de inclusão.
+function _responder(conv, texto, tipo) { return responder(conv, texto, tipo); }
+async function responder(conv, texto, tipo) {
+  try { await _d.enviar(conv.conta, conv.jid, texto, { tipo: tipo || 'inclusao-cdv', telefone: conv.telefone, nome: conv.nome || conv.pushName || '' }); conv.ultimaRespostaEm = Date.now(); marcarPosCdv(conv); gravar(); }
   catch (e) { console.warn('[INCLUSAO] Resposta não saiu para ' + conv.telefone + ': ' + e.message); }
 }
 async function avisarOperador(texto) {
@@ -729,11 +731,11 @@ async function processarBoasVindas() {
   const conv = { jid, conta, telefone: b.telefone, nome: (d && d.nome) || b.nome || '', etapa: 'boas_vindas', tentativas: 0,
     criadoEm: Date.now(), atualizadoEm: Date.now(), origem: 'boas-vindas' };
   e.conversas[jid] = conv;
-  await responder(conv, textoBoasVindasCdv(b.nome || conv.nome, b.premium));
+  await responder(conv, textoBoasVindasCdv(b.nome || conv.nome, b.premium), 'boas-vindas');
   registrar(conv, 'boas_vindas');
   if (!temDireito) {
     await new Promise(r => setTimeout(r, 4000));
-    await responder(conv, 'Assim que o seu acesso aos grupos estiver liberado, é só me mandar aqui: *Quero entrar nos grupos do Clube do Viajante*');
+    await responder(conv, 'Assim que o seu acesso aos grupos estiver liberado, é só me mandar aqui: *Quero entrar nos grupos do Clube do Viajante*', 'boas-vindas');
     conv.etapa = 'fim';
     gravar();
     return;
@@ -774,7 +776,7 @@ async function processarBoasVindas() {
   if (nota) partes.push(nota);
   if (links.length) partes.push('Se algum link não abrir, me responda aqui que eu te ajudo.');
   await new Promise(r => setTimeout(r, 4000));
-  await responder(conv, partes.join('\n\n'));
+  await responder(conv, partes.join('\n\n'), 'boas-vindas');
   registrar(conv, 'boas_vindas_grupos', 'links ' + links.length + ', adicionar ' + adicionar.length + ', estados ' + conv.estadosDisp.length);
   gravar();
 }
@@ -815,6 +817,7 @@ export function avisarBalcaoAprovadoCdv({ telefones, nome }) {
 }
 
 async function _avisarAprovado(tels, nome) {
+  const responder = (c, t) => _responder(c, t, 'balcao');   // log de disparos: tipo balcao
   const e = E();
   // Primeiro telefone com direito ao grupo do Balcão; senão, o primeiro que respondeu.
   let escolhido = null, primeiro = null, ultimoErro = null;
@@ -898,6 +901,7 @@ export function avisarBalcaoRemovidoCdv({ telefone, nome, grupo, formulario }) {
   if (!tel) return { ok: false, erro: 'telefone inválido' };
   if (!algumNumeroDisponivel()) return { ok: false, erro: 'nenhum tico da inclusão conectado' };
   if (_balcaoRepetido('removido', tel, 24 * MS_H)) return { ok: true, repetido: true };
+  const responder = (c, t) => _responder(c, t, 'balcao');   // log de disparos: tipo balcao
   (async () => {
     const jid = await _d.jidDoTelefone(tel);
     const pn = primeiroNome(nome);

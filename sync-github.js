@@ -121,9 +121,13 @@ const RE_NOME_LINKS = /^links_rastreio_\d{4}-\d{2}-\d{2}\.json$/;
 // mes corrente muda; os antigos sobem uma vez. Copia de seguranca: a fonte da
 // verdade continua sendo sessao/grupos_membros_log.json no volume.
 const RE_NOME_MEMBROS = /^grupos_membros_log_\d{4}-\d{2}\.json$/;
+// Shards mensais do log de mensagens no privado (disparos-pessoas.js, 28/11/2026):
+// boas-vindas, inclusao, Balcao, alertas de preco. Nome, telefone e trecho do
+// texto -> repo PRIVADO de dados, como o resto desta pasta.
+const RE_NOME_DISPAROS = /^disparos_pessoas_\d{4}-\d{2}\.json$/;
 function nomeSincronizavel(nome) {
   return NOMES_SINCRONIZAVEIS.has(nome) || RE_NOME_HISTORICO.test(nome) || RE_NOME_PRECOS.test(nome)
-      || RE_NOME_LINKS.test(nome) || RE_NOME_MEMBROS.test(nome);
+      || RE_NOME_LINKS.test(nome) || RE_NOME_MEMBROS.test(nome) || RE_NOME_DISPAROS.test(nome);
 }
 
 // Caminho relativo valido: nome permitido na raiz, ou tenants/<id>/<nome>.

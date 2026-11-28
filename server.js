@@ -103,6 +103,10 @@ import {
   baixarDoGitHub, pushImediato, estadoSync, sincronizacaoAtiva, testarAcesso, agendarPush,
   flushPushesPendentes, pushesPendentes, baixarArquivoDoGitHub, enviosPorArquivo,
 } from './sync-github.js';
+// Log de tudo que sai no PRIVADO de uma pessoa (boas-vindas, inclusao, Balcao,
+// alertas de preco) — 28/11/2026. Ver cabecalho de disparos-pessoas.js.
+import { iniciarDisparosPessoas, comRegistroDeDisparo, listarDisparos,
+         flushDisparosPessoas } from './disparos-pessoas.js';
 
 // ── VITRINE PUBLICA (tudosobrepromos.com) ─────────────────────────────────────
 import {
@@ -659,6 +663,7 @@ async function encerrarComFlush(sinal, codigo = 0) {
     if (sobra < 300) return;
     try { await _flushTodasSessoes(Math.min(3000, sobra)); } catch (e) {}
   };
+  try { flushDisparosPessoas(); } catch (e) {}   // grava o log de disparos e agenda o push
   const pendentes = pushesPendentes();
   if (!pendentes.length) { console.log('[SYNC] ' + sinal + ' — nada no debounce.'); process.exit(codigo); }
 
@@ -27057,7 +27062,16 @@ app.post('/webhook/hubla', async (req, res) => {
     const payload = req.body;
     const tipo = payload?.type;
     console.log(`[Hubla] Evento: ${tipo}`);
-    if (tipo !== 'customer.member_added') return res.status(200).json({ status: 'ignorado', tipo });
+    // Gatilho: customer.member_added OU subscription.activated (assinatura nova ou
+    // reativada). Desde 28/11/2026: a Hubla nem sempre manda member_added — em 28/11
+    // a volta de um ex-membro (oferta "membros antigos") chegou so com
+    // subscription.activated e ficou sem boas-vindas. Reativacao TAMBEM dispara
+    // (decisao do Davi): quem saiu foi tirado dos grupos e nao consegue voltar
+    // sozinho pelo link — a conversa da boas-vindas e que abre a inclusao.
+    // Renovacao (so invoice.payment_succeeded) nao dispara. member_added e
+    // activated da mesma compra nao duplicam: agendarBoasVindasCdv trava
+    // 1 boas-vindas por telefone a cada 24 h.
+    if (tipo !== 'customer.member_added' && tipo !== 'subscription.activated') return res.status(200).json({ status: 'ignorado', tipo });
     const telefone = extrairTelefone(payload);
     const nome = extrairNome(payload);
     if (!telefone) { console.warn('[Hubla] Telefone não encontrado'); return res.status(200).json({ status: 'sem_telefone' }); }
@@ -27080,7 +27094,8 @@ app.post('/webhook/hubla', async (req, res) => {
     const alvoHubla = await resolverJidWhatsApp(telefone, numeroFormatado);
     if (!alvoHubla.existe) console.warn(`[Hubla] ${numeroFormatado} nao confirmado no WhatsApp — tentando mesmo assim.`);
     if (alvoHubla.jid !== numeroFormatado) console.log(`[Hubla] JID corrigido: ${numeroFormatado} → ${alvoHubla.jid}`);
-    await enviarMensagem(alvoHubla.jid, { text: textoBoasVindasCdv(nome, false) });
+    await comRegistroDeDisparo({ tipo: 'boas-vindas', telefone, nome, jid: alvoHubla.jid, conta: 'principal', texto: textoBoasVindasCdv(nome, false) },
+      () => enviarMensagem(alvoHubla.jid, { text: textoBoasVindasCdv(nome, false) }));
     console.log(`[Hubla] ✅ Enviado para ${nome}`);
     return res.status(200).json({ status: 'enviado', para: nome });
   } catch (err) { console.error('[Hubla] Erro:', err); return res.status(500).json({ error: 'Erro interno' }); }
@@ -28613,7 +28628,13 @@ function _numeroDaContaAvisos(apelido) {
   return id ? id.split('@')[0].split(':')[0] : null;
 }
 // texto (string) ou { imagem: Buffer JPEG, legenda } — o aviso com cartão de preço.
-async function _enviarDmAvisos(apelido, jid, texto) {
+// meta: {tipo, telefone?, nome?} para o log de disparos (disparos-pessoas.js).
+// Sem meta = alerta de preco (avisos-preco.js chama com 3 argumentos).
+async function _enviarDmAvisos(apelido, jid, texto, meta) {
+  return comRegistroDeDisparo({ tipo: 'alerta-preco', ...(meta || {}), jid, conta: apelido, texto },
+    () => _enviarDmAvisosSemLog(apelido, jid, texto));
+}
+async function _enviarDmAvisosSemLog(apelido, jid, texto) {
   const conteudo = texto && typeof texto === 'object' && Buffer.isBuffer(texto.imagem)
     ? { image: texto.imagem, caption: String(texto.legenda || ''), mimetype: 'image/jpeg' }
     : { text: String(texto) };
@@ -28744,10 +28765,11 @@ async function _inclProxy(caminho, corpo) {
   if (!r.ok && d.ok === false && d.erro) throw new Error(d.erro);
   return d;
 }
+iniciarDisparosPessoas({ sessaoDir: SESSAO_DIR, agendarPush, baixarArquivo: baixarArquivoDoGitHub });
 iniciarInclusaoCdv({
   caminho: SESSAO_DIR + '/inclusao_cdv.json',
   escreverAtomico,
-  enviar: (apelido, jid, texto) => _enviarDmAvisos(apelido, jid, texto),
+  enviar: (apelido, jid, texto, meta) => _enviarDmAvisos(apelido, jid, texto, meta || { tipo: 'inclusao-cdv' }),
   telefoneDe: _inclTelefoneDe,
   proxy: _inclProxy,
   jaEsta: _inclJaEsta,
@@ -28771,7 +28793,9 @@ iniciarInclusaoCdv({
     const formatado = formatarNumero(tel);
     let jid = formatado;
     try { jid = (await resolverJidWhatsApp(tel, formatado)).jid || formatado; } catch (e) {}
-    return enviarMensagem(jid, { text: texto });
+    // So a boas-vindas usa este caminho (nenhum tico no ar ha 1 h).
+    return comRegistroDeDisparo({ tipo: 'boas-vindas', telefone: tel, jid, conta: 'principal', texto },
+      () => enviarMensagem(jid, { text: texto }));
   },
   linkConvite: _inclLinkConvite,
   removidoPorAdmin: _inclRemovidoPorAdmin,
@@ -28782,6 +28806,14 @@ function _inclAutorizado(req, res) {
   res.status(401).json({ ok: false, erro: 'nao autorizado' });
   return false;
 }
+// Log das mensagens no privado (disparos-pessoas.js, 28/11/2026). Aba "Mensagens
+// enviadas" do gestor-cdv. ?telefone= (8 ultimos digitos) &tipo=a,b &dias= (ate 90)
+// &ok=true|false &limite= (ate 2000). Raiz logada ou X-CDV-Op.
+app.get('/disparos/pessoas', async (req, res) => {
+  if (!_inclAutorizado(req, res)) return;
+  try { res.json(await listarDisparos(req.query || {})); }
+  catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
+});
 // Estado da inclusao: config, fila, quem esta sendo incluido, conversas e o link wa.me.
 app.get('/cdv/inclusao', (req, res) => {
   if (!_inclAutorizado(req, res)) return;
