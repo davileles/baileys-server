@@ -17060,7 +17060,13 @@ const FA_SONO_LIMITE_MS    = 2 * 3600e3;
 const FA_ADD_POR_LINK      = String(process.env.FA_ADD_POR_LINK ?? '1') !== '0';
 const FA_EXEC_SEM_ADD      = new Set(String(process.env.FA_EXEC_SEM_ADD ?? 'tico-04').split(',').map(x => x.trim()).filter(Boolean));
 const FA_TRAFEGO_MIN       = Math.max(1, parseInt(process.env.FA_TRAFEGO_MIN || '10', 10) || 10);
-const FA_RE_GRUPO_SUSPENSO = /\blocked\b|suspen|banid|banned/i;
+const FA_RE_GRUPO_SUSPENSO = /(?<!growth[-_ ])\blocked\b|suspen|banid|banned/i;
+// "growth-locked" NAO e suspensao: e a trava temporaria do WhatsApp contra
+// crescimento rapido (o grupo segue vivo e recebendo gente pelo link). Os passos
+// do grupo ficam adiados FA_ADIAR_GROWTH_H e a fila segue com os outros (29/11/2026).
+const FA_RE_GROWTH_LOCK    = /growth[-_ ]?lock/i;
+const FA_ADIAR_GROWTH_MS   = Math.max(1, parseFloat(process.env.FA_ADIAR_GROWTH_H || '48') || 48) * 3600e3;
+const _faAdiado = (p) => !!(p.adiadoAte && Date.now() < Date.parse(p.adiadoAte));
 
 function _fa() {
   if (!_fa.s) {
@@ -17072,6 +17078,15 @@ function _fa() {
     if (!_fa.s.contagem.porAlvo) _fa.s.contagem.porAlvo = {};
     if (!_fa.s.ultimaAcaoPorConta) _fa.s.ultimaAcaoPorConta = {};
     if (!Array.isArray(_fa.s.atribuicoes)) _fa.s.atribuicoes = [];
+    // Migracao: falha "growth-locked" antiga vira pendente adiada, e a pausa
+    // falsa por esse motivo (lida como suspensao ate 29/11/2026) e desfeita.
+    for (const p of _fa.s.passos) {
+      if (p.estado === 'falha' && FA_RE_GROWTH_LOCK.test(String(p.detalhe || ''))) {
+        p.estado = 'pendente';
+        p.adiadoAte = new Date((Date.parse(p.em) || Date.now()) + FA_ADIAR_GROWTH_MS).toISOString();
+      }
+    }
+    if (_fa.s.pausado && FA_RE_GROWTH_LOCK.test(String(_fa.s.motivo || ''))) { _fa.s.pausado = false; _fa.s.motivo = null; }
     _fa.s.rodando = false;
   }
   return _fa.s;
@@ -17176,10 +17191,22 @@ function _faGruposComTrafego() {
 // Proximo passo pendente: primeiro os grupos sem trafego; os com trafego so
 // quando nao sobrar outro (inclusao e admin do mesmo grupo andam juntos).
 function _faProximo() {
-  const pend = _fa().passos.filter(p => p.estado === 'pendente');
+  const pend = _fa().passos.filter(p => p.estado === 'pendente' && !_faAdiado(p));
   if (pend.length < 2) return pend[0] || null;
   const quentes = _faGruposComTrafego();
   return pend.find(p => !p.jid || !quentes.has(p.jid)) || pend[0];
+}
+// Grupo com growth-locked: adia este passo e os demais pendentes do mesmo grupo.
+function _faAdiarGrupo(p, detalhe) {
+  const ate = new Date(Date.now() + FA_ADIAR_GROWTH_MS).toISOString();
+  for (const x of _fa().passos) {
+    if (x === p || (x.estado === 'pendente' && p.jid && x.jid === p.jid)) {
+      x.estado = 'pendente'; x.adiadoAte = ate;
+      x.motivoAdiado = 'grupo respondeu "' + String(detalhe).slice(0, 40) + '" (trava temporaria de crescimento)';
+    }
+  }
+  _faSalvar();
+  console.warn('[FILA-ADESAO] "' + (p.nome || p.jid) + '" com growth-locked: passos do grupo adiados ate ' + ate + '; a fila segue.');
 }
 // Grupo suspenso no meio da adesao: pausa a fila e avisa o operador (alerta grave).
 async function _faGrupoSuspenso(p, detalhe) {
@@ -17289,7 +17316,12 @@ async function _faTick() {
     // Pula passos ja resolvidos sem pausa, ate achar um que exija acao.
     for (let guarda = 0; guarda < 200; guarda++) {
       const p = _faProximo();
-      if (!p) break;
+      if (!p) {
+        // So restam passos adiados: reagenda para o primeiro vencimento.
+        const venc = s.passos.filter(x => x.estado === 'pendente' && _faAdiado(x)).map(x => Date.parse(x.adiadoAte));
+        if (venc.length) { _faSalvar(); return _faAgendar(Math.max(60e3, Math.min(...venc) - Date.now() + 1000)); }
+        break;
+      }
       const retratos = await _gmRetratos(guarda === 0);   // forca leitura so no 1o passo: pular varios nao vira rajada
       const vivas = new Set(retratos.map(r => r.id));
       let res;
@@ -17319,7 +17351,8 @@ async function _faTick() {
       }
       _faSalvar();
       console.log('[FILA-ADESAO] ' + p.tipo + ' ' + p.alvo + ' em "' + (p.nome || p.jid || p.link) + '": ' + res.estado + ' — ' + res.detalhe + (res.por ? ' (por ' + res.por + ')' : ''));
-      if (res.estado === 'falha' && FA_RE_GRUPO_SUSPENSO.test(String(res.detalhe || ''))) { await _faGrupoSuspenso(p, res.detalhe); return; }
+      if (res.estado === 'falha' && FA_RE_GROWTH_LOCK.test(String(res.detalhe || ''))) _faAdiarGrupo(p, res.detalhe);
+      else if (res.estado === 'falha' && FA_RE_GRUPO_SUSPENSO.test(String(res.detalhe || ''))) { await _faGrupoSuspenso(p, res.detalhe); return; }
 
       if (res.agiu) {
         // Conta caiu logo depois da acao (foi assim em 07/10/2026): pausa tudo.
@@ -17411,6 +17444,7 @@ function _faTextoRelatorio() {
   if (!pend) estado = '🏁 Fila concluída — não há mais nada pendente.';
   else if (s.pausado) estado = '⏸️ PAUSADA: ' + (s.motivo || 'sem motivo') + '\nPara retomar: POST /grupos-gestao/fila-lenta {acao:"retomar"}';
   else if (s.dormirAte && Date.now() < Date.parse(s.dormirAte)) estado = '😴 Dormindo por limite do WhatsApp até ' + new Date(s.dormirAte).toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' });
+  else if (!_faProximo()) estado = '⏳ Só restam passos adiados (trava temporária de crescimento do grupo).';
   else {
     const prox = _faProximo();
     estado = '▶️ Rodando. Próximo: ' + (prox.tipo === 'promote' ? 'promover ' : prox.tipo === 'add' ? 'incluir ' : 'entrar pelo link: ') + prox.alvo + (prox.nome ? ' em ' + prox.nome : '')
@@ -17419,13 +17453,21 @@ function _faTextoRelatorio() {
   return 'Fila de adesão dos ticos — ' + d + '/' + m + '\n\n'
     + estado + '\n\n'
     + linhasFase.join('\n') + '\n'
-    + 'Pendentes: ' + pend + '\n\n'
+    + 'Pendentes: ' + pend + _faTextoAdiados() + '\n\n'
     + '📋 Hoje: ' + hojeOk.length + ' ação(ões) feita(s)' + (hojeFalha.length ? ', ' + hojeFalha.length + ' falha(s)' : '')
     + (Object.keys(cont).length ? ' · executores: ' + Object.entries(cont).map(([k, v]) => k + ' ' + v).join(', ') : '') + '\n'
     + hojeOk.slice(-15).map(p => '• ' + rotulo(p)).join('\n')
     + (hojeOk.length > 15 ? '\n• … e mais ' + (hojeOk.length - 15) : '')
     + (hojeFalha.length ? '\n\n⚠️ Falhas de hoje:\n' + hojeFalha.map(p => '• ' + p.alvo + ' em ' + (p.nome || p.jid || p.link) + ': ' + p.detalhe).join('\n') : '')
     + _faTextoAtribuicoes();
+}
+function _faTextoAdiados() {
+  const ad = _fa().passos.filter(p => p.estado === 'pendente' && _faAdiado(p));
+  if (!ad.length) return '';
+  const grupos = [...new Set(ad.map(p => p.nome || p.jid))];
+  const ate = new Date(Math.min(...ad.map(p => Date.parse(p.adiadoAte))));
+  return '\n⏳ Adiados (growth-locked): ' + ad.length + ' passo(s) em ' + grupos.join(', ') + ', voltam a partir de '
+    + ate.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 function _faTextoAtribuicoes() {
   const at = _fa().atribuicoes || [];
