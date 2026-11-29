@@ -697,8 +697,9 @@ export function textoBoasVindasCdv(nome, premium, produto) {
     + 'A partir de agora você tem acesso aos nossos conteúdos, grupos e oportunidades para acumular e usar melhor seus pontos e milhas.\n\n'
     + 'Meu conselho para o *primeiro passo*: entre na área de membros e *assista*, pelo menos, ao *módulo de boas-vindas*. '
     + 'Lá eu explico como aproveitar os conteúdos, como funcionam os grupos, onde encontrar cada informação e quais são os próximos passos.\n\n'
-    + 'E tem mais: *você já está participando do desafio 100 em 3*. Quem assistir a todas as aulas em até 3 meses ganha um kit de viagens personalizado. '
-    + 'Os detalhes também estão no módulo de boas-vindas.\n\n'
+    // Desafio 100 em 3 só para Escola do Viajante e Clube do Viajante Premium (Davi, 29/11/2026).
+    + (/premium|escola/i.test(nomeProd) ? 'E tem mais: *você já está participando do desafio 100 em 3*. Quem assistir a todas as aulas em até 3 meses ganha um kit de viagens personalizado. '
+    + 'Os detalhes também estão no módulo de boas-vindas.\n\n' : '')
     + 'Que bom ter você aqui! 🚀\n\n'
     + 'Área de membros: ' + LINK_AREA_MEMBROS + '\n\n'
     + 'Davi Leles';
