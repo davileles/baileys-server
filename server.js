@@ -290,7 +290,7 @@ async function avisarTokenMlCaiu(motivo) {
     + 'O radar do ML está parado até a renovação. Para resolver:\n'
     + '1. Abra o Chrome logado na conta de colaborador do ML\n'
     + '2. Clique na extensão e copie o token\n'
-    + '3. Atualize ML_AFF_TOKEN no Railway\n\n'
+    + '3. Cole em gestao.ticapromos.com.br → Config → Credenciais → Token de afiliado (vale na hora, sem reiniciar)\n\n'
     + 'Amazon, Shopee e Magalu seguem normalmente.';
   try {
     await registrarAlerta({ nivel:'critico', origem:'ml', chave:'ml:aff-token',
