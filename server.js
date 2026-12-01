@@ -3,6 +3,7 @@ import { registrarMedidor, estadoMemoria } from './memoria.js';
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   downloadMediaMessage,
   initAuthCreds,
   BufferJSON,
@@ -12,6 +13,36 @@ import makeWASocket, {
   generateWAMessageFromContent,
   normalizeMessageContent,
 } from '@whiskeysockets/baileys';
+
+// Versao do WhatsApp Web informada no login. Em 30/11/2026 o WhatsApp passou a
+// recusar (405 "Connection Failure") a versao fixa do Baileys rc14
+// (2.3000.1043857760), que e a mesma que fetchLatestBaileysVersion devolve.
+// Por isso a versao vem do proprio web.whatsapp.com (sw.js), com cache de 6 h;
+// se a consulta falhar, fica a ultima boa e, sem nenhuma, a do Baileys.
+// WA_VERSION="2.3000.NNNN" no Railway fixa uma versao manualmente (emergencia).
+let _versaoWA = null;
+let _versaoWAEm = 0;
+async function versaoWhatsAppWeb() {
+  const manual = String(process.env.WA_VERSION || '').trim();
+  if (/^\d+\.\d+\.\d+$/.test(manual)) return manual.split('.').map(Number);
+  if (_versaoWA && Date.now() - _versaoWAEm < 6 * 3600 * 1000) return _versaoWA;
+  try {
+    const r = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10000) });
+    if (r?.isLatest && Array.isArray(r.version) && r.version.length === 3) {
+      if (!_versaoWA || _versaoWA.join('.') !== r.version.join('.')) {
+        console.log('[WA] Versao do WhatsApp Web: ' + r.version.join('.'));
+      }
+      _versaoWA = r.version; _versaoWAEm = Date.now();
+      return _versaoWA;
+    }
+    console.log('[WA] Nao consegui ler a versao do WhatsApp Web' + (r?.error ? ': ' + (r.error.message || r.error) : '') + ' — usando a ultima conhecida.');
+  } catch (e) {
+    console.log('[WA] Falha ao ler a versao do WhatsApp Web: ' + e.message + ' — usando a ultima conhecida.');
+  }
+  if (_versaoWA) return _versaoWA;
+  const { version } = await fetchLatestBaileysVersion();
+  return version;
+}
 import express from 'express';
 import cors from 'cors';
 import pino from 'pino';
@@ -1817,7 +1848,7 @@ async function conectarConta(id) {
     await mkdirAsync(dir, { recursive: true });
     const { state, saveCreds, flush: flushSessao } = await useAuthStateAtomico(dir);
     _flushsSessao.set(dir, flushSessao);
-    const { version } = await fetchLatestBaileysVersion();
+    const version = await versaoWhatsAppWeb();
     const s = makeWASocket({
       version,
       auth: state,
@@ -13446,7 +13477,7 @@ async function conectar() {
   try {
     const { state, saveCreds, flush: flushSessao } = await useAuthStateAtomico(SESSAO_DIR);
     _flushsSessao.set(SESSAO_DIR, flushSessao);
-    const { version }          = await fetchLatestBaileysVersion();
+    const version              = await versaoWhatsAppWeb();
     const novaSock = makeWASocket({
       version,
       auth: state,
