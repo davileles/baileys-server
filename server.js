@@ -229,6 +229,9 @@ import { casarDesejosComOferta, MODO_DESEJOS } from './matching-desejos.js';
 import { iniciarInclusaoCdv, observarInclusaoCdv, estadoInclusaoCdv, configurarInclusaoCdv, retomarInclusaoCdv,
          pausarInclusaoCdv, removerDaFilaInclusaoCdv, reiniciarConversaInclusaoCdv, configInclusaoCdv,
          agendarBoasVindasCdv, textoBoasVindasCdv, nomeProdutoBoasVindas, avisarBalcaoAprovadoCdv, avisarBalcaoRemovidoCdv } from './inclusao-cdv.js';
+// IA que responde perguntas dos alunos do CDV (01/12/2026): por ora so no grupo
+// de teste, pelo tico-02. Ver cabecalho de ia-alunos.js.
+import { iniciarIaAlunos, observarIaAlunos, estadoIaAlunos, configurarIaAlunos } from './ia-alunos.js';
 // Avisos de preco no privado para clientes do Tica Promos (pagina /avisos/ do
 // tica-site). Numero exclusivo aviso-*; ver cabecalho de avisos-preco.js.
 import { iniciarAvisosPreco, carregarAvisosPreco, observarMensagemAvisos, previaDoLink as avisosPrevia,
@@ -1959,6 +1962,8 @@ async function conectarConta(id) {
         if (ehContaCampanha(id)) campanhaMarcarResposta(msg).catch(() => {});
         if (tenantDaConta(id) === TENANT_PADRAO) registrarSombra('baileys:' + apelidoDaConta(id), msg);
         if (tenantDaConta(id) === TENANT_PADRAO) registrarContatoPrivado(apelidoDaConta(id), c.sock, msg);
+        // IA de perguntas dos alunos: so o grupo de teste, so a conta configurada.
+        if (tenantDaConta(id) === TENANT_PADRAO) observarIaAlunos(apelidoDaConta(id), c.sock, msg).catch(() => {});
         // A conversa de inclusao nos grupos do CDV vem antes dos avisos de preco
         // (dividem o tico-02): mensagem que e dela nao recebe resposta dos avisos.
         if (tenantDaConta(id) === TENANT_PADRAO && !observarInclusaoCdv(apelidoDaConta(id), c.sock, msg)) observarMensagemAvisos(apelidoDaConta(id), msg);
@@ -28892,6 +28897,21 @@ iniciarInclusaoCdv({
   },
   linkConvite: _inclLinkConvite,
   removidoPorAdmin: _inclRemovidoPorAdmin,
+});
+// IA de perguntas dos alunos (ia-alunos.js, 01/12/2026). Envio pela conta
+// configurada (tico-02): no grupo vai pelo whatsmeow quando a conta usa o motor.
+iniciarIaAlunos({
+  enviar: (apelido, jid, texto) => enviarPelaConta(contaIdDe(TENANT_PADRAO, apelido), jid, { text: texto }),
+  chave: anthropicKey,
+  nomeGrupo: (jid) => NOMES_GRUPOS.get(jid) || '',
+});
+app.get('/ia-alunos', (req, res) => {
+  if (!_inclAutorizado(req, res)) return;
+  res.json({ ok: true, ...estadoIaAlunos() });
+});
+app.post('/ia-alunos/config', (req, res) => {
+  if (!_inclAutorizado(req, res)) return;
+  res.json({ ok: true, config: configurarIaAlunos(req.body || {}) });
 });
 function _inclAutorizado(req, res) {
   if (ehAdminRaiz(req)) return true;
