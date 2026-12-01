@@ -4,7 +4,8 @@
 // rastro, e não havia como responder "esse número recebeu a mensagem?".
 //
 // Cada envio vira uma linha {em, tipo, telefone, jid, nome, conta, ok, erro,
-// texto (até 400 caracteres)}. Tipos usados hoje: boas-vindas, inclusao-cdv,
+// texto (até 1500 caracteres)}; desde 01/12/2026 a resposta da pessoa numa
+// conversa do CDV também entra, com dir:'recebida'. Tipos usados hoje: boas-vindas, inclusao-cdv,
 // balcao, alerta-preco. Grupo NUNCA entra aqui (só privado).
 //
 // Guardado em shards mensais sessao/disparos_pessoas_AAAA-MM.json (mês em SP),
@@ -16,7 +17,9 @@
 
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'fs';
 
-const TEXTO_MAX = 400;
+// 1500 desde 01/12/2026: a aba Mensagens do gestor mostra a conversa inteira
+// (antes 400 cortava a mensagem dos grupos no meio).
+const TEXTO_MAX = 1500;
 const LINHAS_MAX_MES = 60000;        // teto de segurança por shard
 const GRAVAR_APOS_MS = 5000;         // junta rajadas numa gravação só
 
@@ -121,6 +124,9 @@ export function registrarDisparo(r) {
       jid: r.jid ? String(r.jid) : null,
       nome: r.nome ? String(r.nome).slice(0, 80) : null,
       conta: r.conta ? String(r.conta) : null,
+      // 'recebida' = mensagem que a pessoa mandou (só conversas do CDV, desde
+      // 01/12/2026); sem o campo = enviada pelo servidor.
+      ...(r.dir === 'recebida' ? { dir: 'recebida' } : {}),
       ok: r.ok !== false,
       erro: r.ok === false ? String(r.erro || 'falhou').slice(0, 200) : null,
       texto: textoCurto(r.texto),
@@ -175,6 +181,6 @@ export async function listarDisparos(q = {}) {
   todas.sort((a, b) => (b.em < a.em ? -1 : b.em > a.em ? 1 : 0));
   const porTipo = {};
   let falhas = 0;
-  for (const l of todas) { porTipo[l.tipo] = (porTipo[l.tipo] || 0) + 1; if (!l.ok) falhas++; }
+  for (const l of todas) { if (l.dir === 'recebida') continue; porTipo[l.tipo] = (porTipo[l.tipo] || 0) + 1; if (!l.ok) falhas++; }
   return { ok: true, dias, total: todas.length, falhas, porTipo, disparos: todas.slice(0, limite) };
 }

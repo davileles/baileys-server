@@ -29,6 +29,7 @@
 // extenso); quem decide e escreve as mensagens é o código.
 
 import { existsSync, readFileSync } from 'fs';
+import { registrarDisparo } from './disparos-pessoas.js';
 import { ultimaRelacaoAvisos, observarMensagemAvisos, contasDoRodizioTico, contaAptaTico, registrarDonoTico, contaParaPessoaTico } from './avisos-preco.js';
 
 const MS_MIN = 60e3, MS_H = 3600e3;
@@ -126,6 +127,16 @@ function textoDe(msg) {
   const m = msg?.message || {};
   return String(m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption || m.ephemeralMessage?.message?.conversation
     || m.ephemeralMessage?.message?.extendedTextMessage?.text || '').trim();
+}
+// Mensagem que a pessoa mandou numa conversa do CDV (01/12/2026, pedido do Davi:
+// a aba Mensagens do gestor mostra a conversa inteira, com as respostas dela).
+// Vai para o mesmo log de disparos, com dir:'recebida'. Alerta de preço não entra.
+function registrarRecebidaCdv(apelido, msg, jid, telefone, nome) {
+  const m = msg?.message || {};
+  let texto = textoDe(msg);
+  if (!texto) texto = m.audioMessage ? '[áudio]' : m.imageMessage ? '[imagem]' : m.videoMessage ? '[vídeo]'
+    : m.documentMessage ? '[documento]' : m.stickerMessage ? '[figurinha]' : '[mensagem sem texto]';
+  registrarDisparo({ tipo: 'inclusao-cdv', dir: 'recebida', telefone, jid, nome: nome || msg?.pushName || '', conta: apelido, texto, ok: true });
 }
 function hojeE() {
   const e = E(), d = diaSP();
@@ -289,6 +300,7 @@ function rotearPorCadastro(apelido, sock, msg, jid, texto) {
     const m = e.menuCdv[jid];
     if (Date.now() - relAvisos < 24 * MS_H || (m && Date.now() - (m.vistoEm || 0) < MENU_REPETE_MS)) { observarMensagemAvisos(apelido, msg, ctx); return; }
     e.menuCdv[jid] = { em: Date.now(), vistoEm: Date.now(), nome: cli.nome };
+    registrarRecebidaCdv(apelido, msg, jid, cli.telefone, cli.nome);
     for (const [j, x] of Object.entries(e.menuCdv)) if (Date.now() - (x.vistoEm || 0) > 7 * 24 * MS_H) delete e.menuCdv[j];
     gravar();
     try { await _d.enviar(apelido, jid, textoMenuCdv(cli.nome), { tipo: 'inclusao-cdv', nome: cli.nome || '' }); }
@@ -325,6 +337,7 @@ async function tratar(apelido, sock, msg, jid, texto, gatilho) {
   if (gatilho && conv && conv.etapa === 'na_fila') {
     const pos = e.fila.findIndex(f => f.jid === jid);
     if (pos >= 0 || (e.atual && e.atual.jid === jid)) {
+      registrarRecebidaCdv(apelido, msg, jid, conv.telefone, conv.nome || conv.pushName);
       await responder(conv, 'Seu pedido já está na fila de inclusão' + (pos >= 0 ? ' (posição ' + (pos + 1) + ')' : ', e estou te adicionando agora') + '. Te aviso aqui quando terminar.');
       return;
     }
@@ -332,6 +345,7 @@ async function tratar(apelido, sock, msg, jid, texto, gatilho) {
   if (gatilho || !conv) {
     const telefone = await _d.telefoneDe(sock, msg);
     if (!telefone) { console.warn('[INCLUSAO] Não descobri o telefone de ' + jid); return; }
+    registrarRecebidaCdv(apelido, msg, jid, telefone, (conv && conv.nome) || msg.pushName);
     conv = e.conversas[jid] = { jid, conta: apelido, telefone, pushName: msg.pushName || '', etapa: 'inicio', tentativas: 0,
       criadoEm: Date.now(), atualizadoEm: Date.now() };
     registrar(conv, 'pedido');
@@ -341,6 +355,7 @@ async function tratar(apelido, sock, msg, jid, texto, gatilho) {
   }
   conv.atualizadoEm = Date.now();
   if (conv.pushName !== msg.pushName && msg.pushName) conv.pushName = msg.pushName;
+  registrarRecebidaCdv(apelido, msg, jid, conv.telefone, conv.nome || conv.pushName);
   // A pessoa escreveu para outro tico: a conversa (e a inclusão) passa para ele,
   // porque só a conta que recebeu a mensagem pode incluir.
   if (apelido && conv.conta !== apelido) {
@@ -386,6 +401,9 @@ function tipoPosConversa(texto) {
 async function posConversa(apelido, sock, msg, jid, texto, conv) {
   const e = E();
   if (tipoPosConversa(texto) === 'problema') { await tratar(apelido, sock, msg, jid, texto, true); return; }
+  let telPos = conv && conv.telefone;
+  if (!telPos) { try { telPos = await _d.telefoneDe(sock, msg); } catch (err) { telPos = null; } }
+  registrarRecebidaCdv(apelido, msg, jid, telPos, conv && (conv.nome || conv.pushName));
   e.posResp = e.posResp || {};
   if (Date.now() - (e.posResp[jid] || 0) < 24 * MS_H) return;
   e.posResp[jid] = Date.now();
