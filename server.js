@@ -278,7 +278,7 @@ import {
 import { iniciarNotasShopee, estadoNotasShopee, tarefaParaExtensao, pedirRelatorio, receberRelatorio, salvarCertificado,
   salvarConfigCompartilhada as salvarConfigNotasShopee, sincronizarEmpresa as sincronizarEmpresaNotas, importarXmlEmitente, emitirMes as emitirMesNotasShopee, emitirTeste as emitirTesteNotasShopee,
   marcarNota as marcarNotaShopee, baixarDanfse, previaDps, emitirAvulsa as emitirAvulsaNotas,
-  cancelarNota as cancelarNotaShopee, reemitirNota as reemitirNotaShopee } from './notas-shopee.js';
+  cancelarNota as cancelarNotaShopee, reemitirNota as reemitirNotaShopee, salvarTomadores as salvarTomadoresNotas } from './notas-shopee.js';
 import { atenderLongPollPaginasAmazon, registrarResultadoPaginaAmazon, estadoPaginasAmazon } from './paginas-amazon.js';
 import { iniciarPaginasMl, pedirPaginaMl, atenderLongPollPaginasMl, registrarResultadoPaginaMl, estadoPaginasMl, configurarAvisosPaginasMl, testarVerificacaoMl, zerarContagemPaginasMl } from './paginas-ml.js';
 
@@ -24341,6 +24341,12 @@ app.post('/notas-shopee/mes/:mes/emitir', async (req, res) => {
 app.post('/notas-shopee/avulsa', async (req, res) => {
   if (!exigirRaizNotas(req, res)) return;
   try { res.json(await emitirAvulsaNotas(req.body || {})); }
+  catch (e) { res.status(400).json({ ok: false, erro: e.message }); }
+});
+// Tomadores cadastrados da nota avulsa (a lista enviada substitui a anterior).
+app.post('/notas-shopee/tomadores', (req, res) => {
+  if (!exigirRaizNotas(req, res)) return;
+  try { res.json({ ok: true, tomadores: salvarTomadoresNotas((req.body || {}).tomadores) }); }
   catch (e) { res.status(400).json({ ok: false, erro: e.message }); }
 });
 app.post('/notas-shopee/mes/:mes/teste', async (req, res) => {

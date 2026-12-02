@@ -100,7 +100,15 @@ const CONFIG_PADRAO = {
   programas: {},
 };
 
-let E = { config: JSON.parse(JSON.stringify(CONFIG_PADRAO)), proxNDPS: {}, meses: {}, avulsas: [], tarefa: null, cepIbge: {}, log: [], empresaSync: {} };
+// Tomadores cadastrados da nota avulsa (02/12/2026): escolhe o tomador, digita o
+// valor e emite. A Shopee (a quem o Tica emite a nota mensal de afiliado) já vem
+// cadastrada, com os dados de uma NFS-e real (nº 467, nov/2026).
+function TOMADORES_INICIAIS() {
+  return [{ id: 'shopee', apelido: 'Shopee', doc: '35635824000112', nome: 'SHPS TECNOLOGIA E SERVICOS LTDA.', email: '', fone: '',
+            cep: '04538132', xLgr: 'BRIG FARIA LIMA', nro: '3732', xCpl: 'ANDAR 22 23 E 26', xBairro: 'ITAIM BIBI',
+            produtoFiscalId: '', descricao: 'Serviço de afiliado prestado em {mes}' }];
+}
+let E = { config: JSON.parse(JSON.stringify(CONFIG_PADRAO)), proxNDPS: {}, meses: {}, avulsas: [], tomadores: null, tarefa: null, cepIbge: {}, log: [], empresaSync: {} };
 
 function escreverAtomico(caminho, dados) {
   const tmp = caminho + '.tmp';
@@ -142,6 +150,7 @@ export function iniciarNotasShopee(sessaoDir, opcoes = {}) {
   // Nota que estava "emitindo" quando o processo caiu: resultado incerto.
   for (const m of Object.values(E.meses || {})) for (const n of m.notas || []) if (n.status === 'emitindo') n.status = 'incerta';
   if (!Array.isArray(E.avulsas)) E.avulsas = [];
+  if (!Array.isArray(E.tomadores)) E.tomadores = TOMADORES_INICIAIS();
   for (const n of E.avulsas) { if (n.status === 'emitindo') n.status = 'incerta'; if (n.teste && n.teste.status === 'emitindo') n.teste.status = 'incerta'; }
   gravar();
   setTimeout(() => { trabalho().catch(e => console.error('[NFSE] trabalho:', e.message)); }, 4 * 60000).unref();
@@ -844,6 +853,36 @@ function cnpjValido(d) {
   }
   return true;
 }
+// Endereço do tomador digitado/cadastrado: só vai na nota com CEP de 8 dígitos e logradouro.
+function enderecoAvulsa(t) {
+  const e = { cep: digitos(t.cep), xLgr: limpo(t.xLgr), nro: limpo(t.nro) || 'S/N', xCpl: limpo(t.xCpl), xBairro: limpo(t.xBairro), cidade: '', uf: '' };
+  e.ok = e.cep.length === 8 && !!e.xLgr;
+  return e.ok ? e : null;
+}
+function validarTomador(t, ids) {
+  const doc = digitos(t.doc);
+  const tipo = doc.length === 14 ? 'CNPJ' : 'CPF';
+  const nome = limpo(t.nome).slice(0, 300);
+  if (!nome) throw new Error('tomador sem nome');
+  if (!(tipo === 'CNPJ' ? cnpjValido(doc) : cpfValido(doc))) throw new Error(nome + ': CPF/CNPJ inválido');
+  const cep = digitos(t.cep);
+  if (cep && cep.length !== 8) throw new Error(nome + ': CEP precisa de 8 dígitos');
+  let id = String(t.id || '').trim().replace(/[^\w-]/g, '').slice(0, 40) || ('tm-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5));
+  while (ids.has(id)) id = id + '-' + Math.random().toString(36).slice(2, 4);
+  ids.add(id);
+  return { id, apelido: limpo(t.apelido).slice(0, 60), doc, nome, email: limpo(t.email).slice(0, 80), fone: digitos(t.fone).slice(0, 13),
+           cep, xLgr: limpo(t.xLgr).slice(0, 255), nro: limpo(t.nro).slice(0, 60), xCpl: limpo(t.xCpl).slice(0, 156), xBairro: limpo(t.xBairro).slice(0, 60),
+           produtoFiscalId: String(t.produtoFiscalId || '').slice(0, 40), descricao: limpo(t.descricao).slice(0, 2000) };
+}
+// A lista enviada substitui a anterior (dá para remover um tomador).
+export function salvarTomadores(lista) {
+  if (!Array.isArray(lista)) throw new Error('lista de tomadores ausente');
+  const ids = new Set();
+  E.tomadores = lista.slice(0, 100).map(t => validarTomador(t || {}, ids));
+  gravar();
+  registrarLog('Tomadores cadastrados atualizados (' + E.tomadores.length + ')');
+  return E.tomadores;
+}
 export async function emitirAvulsa(corpo = {}) {
   const t = corpo.tomador || {};
   const doc = digitos(t.doc);
@@ -861,6 +900,7 @@ export async function emitirAvulsa(corpo = {}) {
   const n = {
     chave: 'AV-' + Date.now(), avulsa: true, criadaEm: new Date().toISOString(), doc, tipo,
     nome: limpo(t.nome) || doc, email: limpo(t.email), fone: limpo(t.fone), valor, lojas: [],
+    ...(enderecoAvulsa(t) ? { endereco: enderecoAvulsa(t) } : {}),
     produtoFiscalId: pf.id, descricao: limpo(corpo.descricao), competencia: comp, status: corpo.teste ? 'teste' : 'pendente',
   };
   E.avulsas.unshift(n);
@@ -1230,6 +1270,7 @@ export function estadoNotasShopee() {
   });
   return { ok: true, config: E.config, programasNota: PROGRAMAS_NOTA, empresaSync: E.empresaSync || {},
            certificado: estadoCertificado(), bloqueios: bloqueiosEmissao('producao'),
+           tomadores: E.tomadores || [],
            tarefa: E.tarefa, emitindo: _emitindo, mesAlvo: mesAnterior(), meses, log: (E.log || []).slice(0, 30),
            avulsas: (E.avulsas || []).slice(0, 60).map(n => {
              const x = n.teste || n;
