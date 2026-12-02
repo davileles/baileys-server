@@ -10115,11 +10115,21 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
     const _precoGate = _precoPost?.aplicar ? _precoPost.declarado : Number(r.precoFinal);
     const _descEfetivo = (Number(p.preco) > 0 && _precoGate > 0 && _precoGate < p.preco)
       ? Math.round((1 - _precoGate / p.preco) * 100) : 0;
-    const _descGate = Math.max(Number(p.desconto || 0), _descEfetivo);
+    // Preco a vista/Pix (02/12/2026, decisao do Davi): conta no piso quando a
+    // PAGINA do produto confirmou (servidor ou extensao). O a vista so deduzido
+    // do texto do post (avistaOrigem 'post') continua fora — sem confirmacao da
+    // loja, nao prova desconto. Antes so etiqueta e cupom contavam, e oferta com
+    // 10% no Pix confirmado na pagina caia como "desconto 0%".
+    const _descAVista = (Number(p.preco) > 0 && Number(p.precoAVista) > 0
+      && Number(p.precoAVista) < Number(p.preco) && p.avistaOrigem && p.avistaOrigem !== 'post')
+      ? Math.round((1 - Number(p.precoAVista) / Number(p.preco)) * 100) : 0;
+    const _descGate = Math.max(Number(p.desconto || 0), _descEfetivo, _descAVista);
     if (!p.ehDeal && _descGate < _pisoDesc) {
       console.log('[MKT] ' + (p.asin || '?') + ' descartado — desconto '
         + _descGate + '% (etiqueta ' + Number(p.desconto || 0) + '%, com cupom '
-        + _descEfetivo + '%) abaixo do piso de ' + _pisoDesc + '%');
+        + _descEfetivo + '%, a vista ' + _descAVista + '%'
+        + (Number(p.precoAVista) > 0 && p.avistaOrigem === 'post' ? ' — a vista so do post, nao conta' : '')
+        + ') abaixo do piso de ' + _pisoDesc + '%');
       continue;
     }
 
