@@ -3146,8 +3146,19 @@ async function tentarPublicar() {
       // Oferta que outro caminho acabou de mandar nos mesmos grupos: a trava de
       // repeticao recusa. Antes o item ficava na fila e o publicador tentava o
       // mesmo produto a cada minuto (23/11/2026, 08h15-08h33, 18 tentativas).
-      if (!e?.ofertaRepetida && !e?.ofertaVencida) throw e;
-      r = { ok: false, motivo: e.message };
+      // Nicho sem grupo cadastrado (e.semGrupoNicho) tambem sai da fila: em
+      // 02/12/2026 um travesseiro curado como casa_limpeza (nicho sem trilha)
+      // foi tentado a cada minuto das 8h as 17h e, como os curados vem primeiro,
+      // nenhum outro candidato do monitor saiu o dia inteiro.
+      if (e?.ofertaRepetida || e?.ofertaVencida || e?.semGrupoNicho) {
+        r = { ok: false, motivo: e.message };
+      } else {
+        // Qualquer outro erro: tenta de novo, mas no maximo 3 vezes, para um
+        // item com defeito nunca travar a fila inteira.
+        escolhido.falhasPublicar = (escolhido.falhasPublicar || 0) + 1;
+        if (escolhido.falhasPublicar < 3) throw e;
+        r = { ok: false, motivo: e.message + ' (3 tentativas)' };
+      }
     }
     removerDaFila(escolhido.asin);
 

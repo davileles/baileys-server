@@ -5796,11 +5796,18 @@ async function _portaoBombear() {
       }
       _portaoFila.splice(idx, 1);
       _portaoEmVoo = true; _portaoAtualizarContagem();
+      // Falha antes de qualquer envio (e.semEnvio: ex. nicho sem grupo) nao
+      // conta como publicacao: a proxima da fila nao espera os 45-75 s. Em
+      // 02/12/2026 o monitor tentou o mesmo produto a cada minuto desde as 8h e
+      // cada tentativa vazia segurava as capturas dos grupos-fonte.
+      let _semEnvio = false;
       try { item.resolve(await prioridadeEnvioCtx.run(!!item.prioridade, item.fn)); }
-      catch (e) { item.reject(e); }
+      catch (e) { _semEnvio = !!e?.semEnvio; item.reject(e); }
       finally {
-        _portaoUltimoEm = Date.now();
-        _portaoGapMs = msEntrePublicacoes();
+        if (!_semEnvio) {
+          _portaoUltimoEm = Date.now();
+          _portaoGapMs = msEntrePublicacoes();
+        }
         _portaoEmVoo = false; _portaoAtualizarContagem();
       }
     }
@@ -6123,8 +6130,13 @@ async function _despacharOfertaParaDestinos(mensagem, imagem, oferta, opcoes = {
     console.log('[MKT] Oferta #' + (oferta?.id || '?') + ' restrita ao nicho '
       + (opcoes.categoriaNicho || '(qualquer)') + ' — ' + alvos.length + ' de ' + antes + ' grupo(s).');
     if (!alvos.length) {
-      throw new Error('Nenhum grupo de nicho' + (opcoes.categoriaNicho ? ' "' + opcoes.categoriaNicho + '"' : '')
+      const e = new Error('Nenhum grupo de nicho' + (opcoes.categoriaNicho ? ' "' + opcoes.categoriaNicho + '"' : '')
         + ' entre os destinos desta oferta — confira as trilhas na aba Grupos.');
+      // Nada saiu (o portao nao conta a vez) e nao adianta tentar de novo: o
+      // nicho nao tem grupo. Quem chama (monitor de precos) tira o item da fila.
+      e.semEnvio = true;
+      e.semGrupoNicho = true;
+      throw e;
     }
   }
 
