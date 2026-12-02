@@ -16043,6 +16043,30 @@ function _gmNovoJob(dados) {
   return j;
 }
 
+// Queda passageira (ex.: 500 "Stream Errored" com reconexao em ~10 s) nao deve
+// interromper a tarefa: antes de desistir, espera a mesma conta voltar e passa a
+// usar a sessao nova. Bloqueio/logout (401) nao volta nesse prazo e a tarefa para
+// como antes. 01/12/2026: a tico-02 caiu e voltou em 11 s, 1 s depois de uma
+// inclusao do CDV ser interrompida e a fila inteira pausada.
+const GM_RECONEXAO_ESPERA_MS = Math.max(0, Number(process.env.GM_RECONEXAO_ESPERA_MS ?? 45000) || 0);
+async function _gmAguardarReconexao(j, r, ms = GM_RECONEXAO_ESPERA_MS) {
+  const limite = Date.now() + ms;
+  while (true) {
+    const c = _gmContas().find(x => x.id === r.id) || null;
+    if (c && c.sock) {
+      if (c.sock !== r.sock) {
+        console.log('[GESTAO] ' + r.id + ' caiu e voltou — tarefa ' + j.id + ' segue com a sessao nova.');
+        r.sock = c.sock;
+      }
+      return true;
+    }
+    if (Date.now() >= limite) return false;
+    j.proximaEm = new Date(Math.min(limite, Date.now() + 3000)).toISOString();
+    await new Promise(res => setTimeout(res, 3000));
+    j.proximaEm = null;
+  }
+}
+
 async function _gmPausa(j, faixa) {
   const ms = Math.round(faixa[0] + Math.random() * (faixa[1] - faixa[0]));
   j.proximaEm = new Date(Date.now() + ms).toISOString();
@@ -16232,9 +16256,10 @@ async function _gmRodarParticipante(j, { acao, digitos, partId, pedidos, contato
       if (!exec) { j.falhas++; push({ estado: 'bloqueado', detalhe: 'nenhuma conta conectada e admin deste grupo' }); continue; }
     }
 
-    // Conta caiu no meio da tarefa: para aqui. Seguir tentando os outros grupos
+    // Conta caiu no meio da tarefa: espera ate GM_RECONEXAO_ESPERA_MS ela voltar
+    // (queda passageira). Nao voltou: para aqui. Seguir tentando os outros grupos
     // (ou passar a vez para outra conta) so repetiria o que derrubou a primeira.
-    if (!viva(exec)) {
+    if (!viva(exec) && !(await _gmAguardarReconexao(j, exec))) {
       j.falhas++; push({ estado: 'falha', por: exec.id, detalhe: 'a conta caiu antes deste grupo — nao tentei' });
       return _gmFimJob(j, 'a conta ' + exec.id + ' caiu no meio da tarefa — parei aqui. Confira a conexao dela antes de tentar de novo.');
     }
