@@ -10759,7 +10759,7 @@ async function processarBufferOfertaMilhas(jid, opts = {}) {
   // PDF so e lido por modelo com suporte a documento; o haiku padrao cobre o
   // resto e e mais barato, entao a troca acontece apenas quando ha PDF.
   const ia = await chamarClaude(OFERTA_MILHAS_SYSTEM, conteudo, 1800,
-    pdfs.length ? 'claude-sonnet-4-5-20250929' : undefined);
+    pdfs.length ? 'claude-sonnet-4-6' : undefined);
   if (!ia) {
     registrarDescarteCdv({ jid, motivo: 'extracao de oferta falhou',
       detalhe: _ultimoMotivoClaude || 'IA nao respondeu', texto: textoBruto });
