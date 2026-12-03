@@ -2620,7 +2620,8 @@ export async function comPrecoAVista(p, texto = '') {
 //   3. o post fala em cupom/desconto no carrinho sem dar o codigo, ou nem fala:
 //      o codigo da pagina entra (e a loja declarando, nao inferencia — mesmo
 //      criterio do cupom da pagina do ML).
-// Ficam de fora cupom de primeira compra, exclusivo Prime e promocao sem
+// Ficam de fora cupom de primeira compra, exclusivo Prime (salvo quando o
+// proprio post cita o codigo: ai entra com a linha IMPORTANTE) e promocao sem
 // codigo nem valor ("Compre agora e economize mais 15%"). "Só no app" vira a
 // linha IMPORTANTE. A pagina lida e a de /dp/ASIN sem vendedor fixo — a mesma
 // que o nosso link abre: se o buy box for outro vendedor sem o cupom, o cupom
@@ -2784,6 +2785,9 @@ function citaPalavraComoCodigo(texto, codUp) {
   return new RegExp('`' + esc + '`').test(t);
 }
 
+const RE_CODIGO_EMOJI = /(?:\u{1F39F}|\u{1F3AB})\uFE0F?[ \t]*[`*_]*([A-Z0-9][A-Z0-9._-]{3,29})[`*_]*[ \t]*(?=\r?\n|$)/gu;
+const PALAVRAS_NAO_CODIGO_EMOJI = new Set(['CUPOM', 'CUPONS', 'CODIGO', 'OFERTA', 'OFERTAS', 'VALOR', 'IMPERDIVEL', 'INGRESSO', 'INGRESSOS']);
+
 export function codigosCitadosNoPost(texto) {
   const t = String(texto || '');
   const achados = new Set();
@@ -2795,6 +2799,14 @@ export function codigosCitadosNoPost(texto) {
   }
   for (const m of t.matchAll(/`([A-Z0-9][A-Z0-9._-]{3,29})`/g)) {
     if (!PALAVRAS_NAO_CODIGO.has(m[1])) achados.add(m[1]);
+  }
+  // Codigo sozinho na linha do emoji de cupom, sem a palavra "cupom"
+  // (03/12/2026, #61514: o PPV Promocoes escreve so "\u{1F39F}\uFE0F IMPERDIVEL30" e o
+  // codigo passava como nao citado). Conservador: caixa alta, token unico ate o
+  // fim da linha e fora das palavras que nao sao codigo.
+  for (const m of t.matchAll(RE_CODIGO_EMOJI)) {
+    if (PALAVRAS_NAO_CODIGO.has(m[1]) || PALAVRAS_NAO_CODIGO_EMOJI.has(m[1])) continue;
+    achados.add(m[1]);
   }
   return [...achados];
 }
@@ -2832,6 +2844,18 @@ export async function cupomDaPaginaAmazon(p, texto) {
   let escolhido = null;
   if (citados.length) {
     escolhido = uteis.find(c => citados.includes(String(c.codigo).toUpperCase())) || null;
+    // Cupom exclusivo Prime que o PROPRIO post cita (03/12/2026, #61514: post
+    // R$ 56,62 com IMPERDIVEL30, loja R$ 80,88): a pagina confirma o codigo, a
+    // oferta sai com o preco com cupom e a linha IMPORTANTE avisa da condicao.
+    // Sem citacao no post o cupom Prime continua de fora.
+    if (!escolhido) {
+      escolhido = lido.cupons
+        .filter(c => c && c.prime && !c.primeiraCompra && c.codigo && c.tipo && c.valor > 0)
+        .filter(c => !(c.minimo > 0) || p.preco >= c.minimo)
+        .filter(c => c.tipo === 'pct' || Number(c.valor) < p.preco)
+        .filter(valePelaBase)
+        .find(c => citados.includes(String(c.codigo).toUpperCase())) || null;
+    }
     if (!escolhido) {
       // Codigo citado que a pagina nao tem. So conta como "acabou" se nenhum
       // cupom da pagina (nem de 1a compra/Prime) tem esse codigo.
@@ -2850,7 +2874,10 @@ export async function cupomDaPaginaAmazon(p, texto) {
   if (!escolhido) return null;
   const desconto = descontoDe(escolhido);
   if (!(desconto > 0) || desconto >= p.preco) return null;
-  const importante = escolhido.pagamento
+  const importante = escolhido.prime
+    ? 'Cupom exclusivo para membros Prime — insira o código na finalização da compra'
+      + (escolhido.soApp ? ' (só no app da Amazon)' : '')
+    : escolhido.pagamento
     ? 'Cupom válido pagando com ' + escolhido.pagamento + ' — insira o código na finalização da compra'
     : escolhido.soApp
     ? 'Válido só no app da Amazon — insira o código na finalização da compra'
@@ -2858,6 +2885,7 @@ export async function cupomDaPaginaAmazon(p, texto) {
   return {
     cupom: { codigo: escolhido.codigo, desconto, citado: citados.length > 0, generico: false,
              pagina: true, soApp: escolhido.soApp, salvar: escolhido.salvar,
+             ...(escolhido.prime ? { prime: true } : {}),
              tipo: escolhido.tipo, valor: escolhido.valor },
     importante, fonte: lido.fonte,
   };
@@ -3795,7 +3823,7 @@ export async function processarTextoAmazon(texto, opcoes = {}) {
           cupom = cp.cupom;
           if (cp.importante && !String(p.importante || '').trim()) p.importante = cp.importante;
           console.log('[MKT] ' + p.asin + ' + cupom da pagina ' + cupom.codigo + ' (-R$ ' + cupom.desconto.toFixed(2) + ')'
-            + (cupom.soApp ? ' [so no app]' : '') + (cupom.citado ? ' [citado no texto]' : ' [nao citado no post]') + ' via ' + cp.fonte);
+            + (cupom.soApp ? ' [so no app]' : '') + (cupom.prime ? ' [exclusivo Prime]' : '') + (cupom.citado ? ' [citado no texto]' : ' [nao citado no post]') + ' via ' + cp.fonte);
         } else if (cp?.ausente) {
           cupomPaginaAusente = cp.ausente;
           console.log('[MKT] ' + p.asin + ' post cita ' + cp.ausente.join(', ') + ' e a pagina nao tem o cupom (via ' + cp.fonte + ')');
@@ -3806,7 +3834,7 @@ export async function processarTextoAmazon(texto, opcoes = {}) {
       produto: p,
       cupom: cupom ? { codigo: cupom.codigo || cupom.reg?.codigo, desconto: cupom.desconto, citado: cupom.citado,
                        generico: !!cupom.generico,
-                       ...(cupom.pagina ? { pagina: true, soApp: !!cupom.soApp, salvar: !!cupom.salvar, tipo: cupom.tipo, valor: cupom.valor } : {}) } : null,
+                       ...(cupom.pagina ? { pagina: true, soApp: !!cupom.soApp, salvar: !!cupom.salvar, ...(cupom.prime ? { prime: true } : {}), tipo: cupom.tipo, valor: cupom.valor } : {}) } : null,
       ...(cupomPaginaAusente ? { cupomPaginaAusente } : {}),
       precoFinal: cupom ? Math.max(0, p.preco - cupom.desconto) : p.preco,
       // Preco que a mensagem realmente anuncia. Quem le isto para comparar com
