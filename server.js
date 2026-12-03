@@ -9083,6 +9083,10 @@ const AVISO_CUPOM_SEM_BASE_TTL_MS = 6 * 60 * 60 * 1000;
 // Continuam em card: trava de queda anormal, versao editada de post que ja
 // saiu e falha real de envio. SEM_CARD_OFERTA=0 volta ao comportamento antigo.
 const SEM_CARD_OFERTA = String(process.env.SEM_CARD_OFERTA ?? '1') !== '0';
+const SEM_CARD_POST_MAX_PCT = (() => {
+  const n = Number(process.env.SEM_CARD_POST_MAX_PCT ?? 10);
+  return Number.isFinite(n) && n >= 0 ? n : 10;
+})();
 
 // ── CUPOM CONFIRMADO NA PAGINA ENTRA NA BASE (03/12/2026, decisao do Davi) ───
 // Post cita um codigo que a base nao tem e a pagina do produto confirma o cupom
@@ -10568,6 +10572,25 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
     // oferta: ela segue com o preco da loja e ja passou pelo piso e pelo filtro
     // acima. Edicao de post e queda anormal continuam indo ao operador.
     const _semCard = SEM_CARD_OFERTA && !opcoes.edicao && autoEnvioModoOferta() === 'on';
+    // Trava do preco do post ignorado (03/12/2026, aprovada pelo Davi): se a
+    // loja esta mais de SEM_CARD_POST_MAX_PCT (10%) ACIMA do preco que o post
+    // anunciou e o produto nao tem historico para o filtro julgar, a oferta e
+    // descartada — sairia bem mais cara que o post sem nenhuma prova de que e
+    // boa (caso de 03/12: post R$ 80, loja R$ 127,49, produto novo no ML).
+    // Com historico, quem decide e o filtro de preco. 0 desliga a trava.
+    if (_semCard && _precoPost?.ignorado && SEM_CARD_POST_MAX_PCT > 0 && !_filtro?.julgavel
+        && Number(_precoPost.declarado) > 0
+        && Number(_precoPost.calculado) > Number(_precoPost.declarado) * (1 + SEM_CARD_POST_MAX_PCT / 100)) {
+      const _acima = Math.round((Number(_precoPost.calculado) / Number(_precoPost.declarado) - 1) * 1000) / 10;
+      oferta.status = 'rejeitado';
+      oferta.motivoFila = 'loja R$ ' + _precoPost.calculado + ' esta ' + String(_acima).replace('.', ',')
+        + '% acima do preco do post (R$ ' + _precoPost.declarado + ') e o produto nao tem historico de preco';
+      oferta.descartadaSemCard = true;
+      filaPendentes.unshift(oferta);
+      salvarFila();
+      console.log('[SEMCARD] Oferta #' + oferta.id + ' ' + (p.asin || '?') + ' DESCARTADA — ' + oferta.motivoFila);
+      continue;
+    }
     // Preco so do texto do grupo (Magalu): nao ha preco para conferir.
     if (_semCard && _seguraPorPreco && !_filtro?.bloqueia) {
       oferta.status = 'rejeitado';
