@@ -2886,6 +2886,11 @@ export async function cupomDaPaginaAmazon(p, texto) {
     cupom: { codigo: escolhido.codigo, desconto, citado: citados.length > 0, generico: false,
              pagina: true, soApp: escolhido.soApp, salvar: escolhido.salvar,
              ...(escolhido.prime ? { prime: true } : {}),
+             // Premissas para o cadastro na base (03/12/2026): minimo do selo e
+             // condicoes que impedem o cadastro (pagamento, primeira compra).
+             ...(Number(escolhido.minimo) > 0 ? { minimo: Number(escolhido.minimo) } : {}),
+             ...(escolhido.pagamento ? { pagamento: escolhido.pagamento } : {}),
+             ...(escolhido.primeiraCompra ? { primeiraCompra: true } : {}),
              tipo: escolhido.tipo, valor: escolhido.valor },
     importante, fonte: lido.fonte,
   };
@@ -3834,7 +3839,9 @@ export async function processarTextoAmazon(texto, opcoes = {}) {
       produto: p,
       cupom: cupom ? { codigo: cupom.codigo || cupom.reg?.codigo, desconto: cupom.desconto, citado: cupom.citado,
                        generico: !!cupom.generico,
-                       ...(cupom.pagina ? { pagina: true, soApp: !!cupom.soApp, salvar: !!cupom.salvar, ...(cupom.prime ? { prime: true } : {}), tipo: cupom.tipo, valor: cupom.valor } : {}) } : null,
+                       ...(cupom.pagina ? { pagina: true, soApp: !!cupom.soApp, salvar: !!cupom.salvar, ...(cupom.prime ? { prime: true } : {}),
+                                            ...(cupom.minimo > 0 ? { minimo: cupom.minimo } : {}), ...(cupom.pagamento ? { pagamento: cupom.pagamento } : {}),
+                                            ...(cupom.primeiraCompra ? { primeiraCompra: true } : {}), tipo: cupom.tipo, valor: cupom.valor } : {}) } : null,
       ...(cupomPaginaAusente ? { cupomPaginaAusente } : {}),
       precoFinal: cupom ? Math.max(0, p.preco - cupom.desconto) : p.preco,
       // Preco que a mensagem realmente anuncia. Quem le isto para comparar com

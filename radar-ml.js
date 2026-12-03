@@ -1950,7 +1950,7 @@ export function normalizarMl(it) {
 
 import { melhorCupom, melhorCupomAplicavel, codigosDaBaseCitados, cupomPorCodigo, cupomVigente,
          calcularDesconto, templateDaLoja, renderTemplate, varsDoProduto,
-         casarCupomDaPagina, registrarCupomBase, comRastreio } from './radar-amazon.js';
+         casarCupomDaPagina, registrarCupomBase, comRastreio, codigosCitadosNoPost } from './radar-amazon.js';
 
 // Rastreio identico ao da Amazon: registra o produto no ledger; para esta
 // loja a URL sai intacta (parametro extra pode quebrar a atribuicao da rede).
@@ -2540,6 +2540,14 @@ export async function processarTextoMl(texto, opcoes = {}) {
     //      que o item e elegivel.
     // A pagina vence quando casa com a base, porque promete um desconto que o
     // checkout realmente entrega.
+    // Post de UM produto que cita UM codigo fora da base, e o anuncio declara
+    // UM cupom cujo desconto fecha com o preco do post: cadastra o codigo com a
+    // regra da pagina ANTES de resolver, para esta oferta ja sair com ele.
+    let cupomAprendido = null;
+    if (legiveis.length === 1) {
+      try { cupomAprendido = aprenderCupomCitadoMl(dados.cuponsPagina, p.preco, texto, { precoDoPost: opcoes.precoDoPost, id: p.id }); }
+      catch (e) { console.warn('[CUPOM-PAGINA] ML aprendizado falhou: ' + e.message); }
+    }
     const daPagina = resolverCupomPaginaMl(dados.cuponsPagina, p.preco);
     let cupom = daPagina.cupom;
     // urlOrigem: o link como ele aparece NO POST. Post que cita varios cupons
@@ -2584,6 +2592,7 @@ export async function processarTextoMl(texto, opcoes = {}) {
       // Cupom no anuncio sem correspondente na base: o server avisa o operador.
       avisoCupomPagina: daPagina.aviso,
       cupomAmbiguo: _cupomAmbiguo,
+      ...(cupomAprendido ? { cupomAprendido } : {}),
       precoFinal: cupom ? Math.max(0, p.preco - cupom.desconto) : p.preco,
       mensagem: formatarOfertaMl(p, { cupom }),
     });
@@ -3618,6 +3627,60 @@ function cupomPaginaSemCodigo(p, desconto, motivo) {
              ambiguo: false, reg: null, motivoSemCodigo: motivo || null },
     aviso: null,
   };
+}
+
+// ── CUPOM CITADO NO POST + CUPOM DECLARADO NO ANUNCIO = CADASTRO NA BASE ────
+// 03/12/2026, decisao do Davi: "se citou um cupom que nao esta na base, mas a
+// pagina tem esse cupom e deu para identificar o cupom e as premissas, cadastra
+// e usa para essa e para as demais ofertas". A pagina do ML nunca mostra o
+// codigo, so a regra (%, teto, minimo) e a campanha; o codigo vem do post. So
+// cadastra quando a identificacao e inequivoca:
+//   - o post cita UM unico codigo, e ele nao esta vigente na base (codigo que o
+//     operador desativou nao e ressuscitado);
+//   - o anuncio declara UM unico cupom que vale para este preco (relampago, que
+//     nao tem codigo, fica de fora), com campanha que o mapa nao conhece e que
+//     nao casa com nenhum cupom ja cadastrado;
+//   - o preco que o post anuncia fecha com preco da loja - desconto do cupom
+//     (3% ou R$ 2 de folga). Sem preco no post, nao cadastra.
+// Entra como RESTRITO e com a campanha: so e usado em anuncio que declare a
+// mesma campanha ou em post que cite o codigo. Validade padrao de 24 h,
+// renovada quando acontecer de novo. CUPOM_PAGINA_NA_BASE=0 desliga.
+export function aprenderCupomCitadoMl(cuponsPagina, preco, texto, opcoes = {}) {
+  if (String(process.env.CUPOM_PAGINA_NA_BASE ?? '1') === '0') return null;
+  preco = Number(preco);
+  const post = Number(opcoes.precoDoPost);
+  if (!(preco > 0) || !(post > 0)) return null;
+  const citados = codigosCitadosNoPost(texto);
+  if (citados.length !== 1) return null;
+  const codigo = String(citados[0]).toUpperCase();
+  const jaTem = cupomPorCodigo('Mercado Livre', codigo);
+  if (jaTem && (cupomVigente(jaTem) || jaTem.ativo === false)) return null;
+  const validos = (cuponsPagina || []).filter(c => c && c.tipo && Number(c.valor) > 0
+    && !c.relampago && cupomPaginaValeParaPreco(c, preco));
+  if (validos.length !== 1) return null;
+  const c = validos[0];
+  if (!c.idCampanhaLoja || campanhaMlConhecida(c.idCampanhaLoja)) return null;
+  if (c.tipo === 'pct' && Number(c.valor) >= 90) return null;
+  const casado = casarCupomDaPagina('Mercado Livre', { ...c, precoRef: preco });
+  if (casado.reg || casado.ambiguo) return null;        // a base ja explica este cupom
+  const desconto = descontoSeguroMl(c, preco);
+  if (!(desconto > 0) || desconto >= preco) return null;
+  const final = preco - desconto;
+  if (Math.abs(post - final) > Math.max(2, final * 0.03)) return null;
+  const hoje = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  const reg = registrarCupomBase({
+    loja: 'Mercado Livre', codigo, tipo: c.tipo === 'pct' ? 'pct' : 'reais', valor: Number(c.valor),
+    minimo: Number(c.minimo) > 0 ? Number(c.minimo) : null,
+    limite: Number(c.teto) > 0 ? Number(c.teto) : null,
+    idCampanhaLoja: String(c.idCampanhaLoja), restrito: true,
+    observacao: 'Cadastrado sozinho em ' + hoje + ': citado no post e declarado no anuncio '
+      + (opcoes.id || '') + ' (campanha ' + c.idCampanhaLoja + ')',
+  });
+  if (reg) console.log('[CUPOM-PAGINA] ML ' + codigo + ' cadastrado pela pagina — '
+    + (c.tipo === 'pct' ? c.valor + '%' : 'R$ ' + c.valor)
+    + (c.minimo ? ', min R$ ' + c.minimo : '') + (c.teto ? ', teto R$ ' + c.teto : '')
+    + ', campanha ' + c.idCampanhaLoja + ' (post R$ ' + post + ' x calculado R$ ' + final.toFixed(2) + ')');
+  return reg;
 }
 
 export function resolverCupomPaginaMl(cupons, preco) {

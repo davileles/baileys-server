@@ -4,6 +4,7 @@
     "server.js": {
       "minLinhas": 7880,
       "obrigatorio": [
+        "function cadastrarCupomConfirmadoNaPagina(",
         "app.get('/mkt/notas'",
         "app.post('/mkt/notas/config'",
         "app.delete('/agendamentos/:id'",
@@ -360,6 +361,7 @@
     "radar-ml.js": {
       "minLinhas": 927,
       "obrigatorio": [
+        "export function aprenderCupomCitadoMl",
         "export async function ativarCupomMl",
         "export async function avaliarOfertaCatalogoMl",
         "export async function buscarDadosProdutoMl",

@@ -6098,6 +6098,13 @@ async function _despacharOfertaParaDestinos(mensagem, imagem, oferta, opcoes = {
   console.log('[MKT] Oferta #' + (oferta?.id || '?') + ' roteamento: ' + explicarRoteamento(_rota)
     + ' -> ' + alvos.length + ' grupo(s).');
   }
+  // Fonte dedicada a um nicho com produto de outra categoria (03/12/2026,
+  // SEM CARD NO AUTO-ENVIO): nao entra no nicho, sai so nos grupos gerais.
+  if (opcoes.forcarGerais && !_manuais) {
+    alvos = destinosGerais();
+    console.log('[MKT] Oferta #' + (oferta?.id || '?') + ' fora do nicho da fonte — so nos grupos gerais ('
+      + alvos.length + ').');
+  }
   // ── RECORTE POR TIPO DE DESTINO ──
   // Usado pelo monitor de precos quando o produto e curado e o desconto nao foi
   // fundo o bastante para interromper o grupo geral: a MESMA oferta sai, so que
@@ -9061,6 +9068,76 @@ const _TIPOS_IGNORADOS = new Set(['protocolMessage','reactionMessage','pollUpdat
 const AVISOS_CUPOM_SEM_BASE = new Map();
 const AVISO_CUPOM_SEM_BASE_TTL_MS = 6 * 60 * 60 * 1000;
 
+// ── SEM CARD NO AUTO-ENVIO (03/12/2026, decisao do Davi) ─────────────────────
+// De 30/11 a 03/12 foram 266 cards de oferta no bot e NENHUM foi aprovado: card
+// virou descarte com atraso. Regra nova: oferta de grupo-fonte nao para mais em
+// card por causa de preco do post, cupom ou nicho. Ela segue com o PRECO
+// CONFIRMADO DA LOJA (sem o cupom que nao deu para confirmar) e quem decide e
+// o piso de desconto + o filtro de preco: passou, sai; nao passou, descarta.
+//   - preco do post diferente do da loja  -> ignora o do post, usa o da loja
+//   - cupom fora da base / varios cupons / resgate ilegivel / cupom sumiu da
+//     pagina -> segue sem cupom (o aviso "cupom fora da base" continua indo ao
+//     operador, para ele cadastrar)
+//   - fonte de nicho com produto de outra categoria -> so nos grupos gerais
+//   - Magalu (preco so do texto do grupo) -> descartada
+// Continuam em card: trava de queda anormal, versao editada de post que ja
+// saiu e falha real de envio. SEM_CARD_OFERTA=0 volta ao comportamento antigo.
+const SEM_CARD_OFERTA = String(process.env.SEM_CARD_OFERTA ?? '1') !== '0';
+
+// ── CUPOM CONFIRMADO NA PAGINA ENTRA NA BASE (03/12/2026, decisao do Davi) ───
+// Post cita um codigo que a base nao tem e a pagina do produto confirma o cupom
+// e a regra dele: o cupom e cadastrado na hora e passa a valer para esta e para
+// as proximas ofertas. Amazon: o selo da pagina traz codigo, valor e minimo
+// (aqui). Mercado Livre: aprenderCupomCitadoMl em radar-ml.js. Cupom Prime, de
+// primeira compra ou preso a meio de pagamento NAO entra (a base nao guarda
+// essas condicoes). Validade padrao de 24 h, renovada quando a pagina confirmar
+// de novo. CUPOM_PAGINA_NA_BASE=0 desliga.
+function cadastrarCupomConfirmadoNaPagina(p, r) {
+  if (String(process.env.CUPOM_PAGINA_NA_BASE ?? '1') === '0') return null;
+  const c = r?.cupom;
+  if (!c || !c.pagina || !c.citado || !c.codigo || p?.loja !== 'Amazon') return null;
+  if (c.prime || c.pagamento || c.primeiraCompra) return null;
+  const codigo = String(c.codigo).toUpperCase();
+  const jaTem = cupomPorCodigo('Amazon', codigo);
+  // Vigente: nada a fazer. Desativado pelo operador: nao ressuscita.
+  if (jaTem && (cupomVigente(jaTem) || jaTem.ativo === false)) return null;
+  const tipo = c.tipo === 'pct' ? 'pct' : (c.tipo === 'valor' || c.tipo === 'reais' ? 'reais' : null);
+  const valor = Number(c.valor);
+  if (!tipo || !(valor > 0) || (tipo === 'pct' && valor >= 90)) return null;
+  const hoje = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  return registrarCupomBase({
+    loja: 'Amazon', codigo, tipo, valor,
+    minimo: Number(c.minimo) > 0 ? Number(c.minimo) : null,
+    observacao: 'Cadastrado sozinho em ' + hoje + ': citado no post e confirmado na pagina do produto '
+      + (p.asin || '') + (c.soApp ? ' (so no app)' : ''),
+  });
+}
+
+async function avisarCupomAprendido(reg, p, jid) {
+  if (!reg?.codigo) return;
+  const grupo = jid ? (NOMES_GRUPOS.get(jid) || String(jid).split('@')[0]) : '—';
+  const brl = (v) => 'R$ ' + Number(v).toFixed(2).replace('.', ',');
+  const texto = '🏷️ *Cupom cadastrado sozinho*\n\n'
+    + '*Cupom* ' + reg.codigo + '\n'
+    + '*Loja* ' + (reg.loja || '—') + '\n'
+    + '*Regra* ' + (reg.tipo === 'pct' ? reg.valor + '%' : brl(reg.valor))
+    + (reg.minimo ? ', mínimo ' + brl(reg.minimo) : '')
+    + (reg.limite ? ', teto ' + brl(reg.limite) : '') + '\n'
+    + '*Oferta* ' + (p?.titulo || p?.asin || '—') + '\n'
+    + '*Grupo de origem* ' + grupo + '\n\n'
+    + 'O post citou o código e a página do produto confirmou o cupom. Ele entrou na base '
+    + '(validade de 24 h, renovada quando a página confirmar de novo) e já vale para esta e '
+    + 'para as próximas ofertas. Confira na aba Cupons se a regra está certa.';
+  try {
+    await registrarAlerta({
+      nivel: 'info', origem: 'radar', chave: 'cupom-aprendido:' + reg.loja + ':' + reg.codigo,
+      titulo: 'Cupom cadastrado sozinho — ' + reg.loja + ' (' + reg.codigo + ')',
+      corpo: texto, ofertaId: p?.id || null,
+    });
+    console.log('[CUPOM-APRENDIDO] ' + reg.loja + ' — ' + reg.codigo + ' (grupo ' + grupo + ')');
+  } catch (e) { console.error('[CUPOM-APRENDIDO] Falha ao avisar operador:', e.message); }
+}
+
 async function avisarCupomDesconhecido(loja, codigos, p, jid, foiParaFila = false) {
   const agora = Date.now();
   const novos = codigos.filter(cod => {
@@ -9082,8 +9159,11 @@ async function avisarCupomDesconhecido(loja, codigos, p, jid, foiParaFila = fals
     + (p.link ? '*Link* ' + p.link + '\n' : '')
     + '*Grupo de origem* ' + grupo + '\n\n'
     + (foiParaFila
-        ? 'A oferta foi para a fila de aprovação — pelo preço cheio ela não sai sem revisão. '
-          + 'Cadastre o cupom na base antes de aprovar para o radar aplicar o desconto.'
+        ? (SEM_CARD_OFERTA
+            ? 'A oferta seguiu SEM o cupom: pelo preço da loja ela só sai se passar no filtro de preço. '
+              + 'Se o cupom existir, cadastre na base para as próximas saírem com o desconto.'
+            : 'A oferta foi para a fila de aprovação — pelo preço cheio ela não sai sem revisão. '
+              + 'Cadastre o cupom na base antes de aprovar para o radar aplicar o desconto.')
         : 'Outro cupom da base já cobriu esta oferta. Cadastre o citado para o radar '
           + 'considerar nas próximas.');
 
@@ -9125,9 +9205,13 @@ async function avisarCupomAnuncioSemBase(aviso, p, jid, foiParaFila = false) {
     + (p.link ? '*Link* ' + p.link + '\n' : '')
     + '*Grupo de origem* ' + grupo + '\n\n'
     + (foiParaFila
-        ? 'A oferta foi para a fila de aprovação: o anúncio confirma o desconto, mas sem o '
-          + 'código na base não há o que passar ao membro. Rode /ml/sync-cupons-conta '
-          + 'para importar os cupons da conta com código e campanha.'
+        ? (SEM_CARD_OFERTA
+            ? 'A oferta seguiu SEM o cupom (preço da loja, o filtro de preço decide): o anúncio confirma '
+              + 'o desconto, mas sem o código na base não há o que passar ao membro. Cadastre o cupom '
+              + 'com essa campanha para as próximas saírem com o desconto.'
+            : 'A oferta foi para a fila de aprovação: o anúncio confirma o desconto, mas sem o '
+              + 'código na base não há o que passar ao membro. Rode /ml/sync-cupons-conta '
+              + 'para importar os cupons da conta com código e campanha.')
         : 'Outro cupom da base já cobriu esta oferta. Rode /ml/sync-cupons-conta '
           + 'para importar os cupons da conta com código e campanha.');
 
@@ -9970,7 +10054,13 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
       // a regra ANTES do pipeline, para a oferta ja sair com o desconto.
       try { await incorporarCupomMlDesconhecido(texto); }
       catch (e) { console.warn('[CUPONS-ML] Incorporacao de cupom citado falhou:', e.message); }
-      try { resultados.push(...await processarTextoMl(texto)); }
+      try {
+        // Preco anunciado no post: premissa para cadastrar sozinho o cupom que o
+        // post cita e o anuncio declara (aprenderCupomCitadoMl, 03/12/2026).
+        let _precoPostMl = null;
+        try { _precoPostMl = precoPorDoPost(texto)?.preco || null; } catch (e) { /* leitura do post nunca segura o pipeline */ }
+        resultados.push(...await processarTextoMl(texto, { precoDoPost: _precoPostMl }));
+      }
       catch (e) { console.error('[ML] Falha no pipeline:', e.message); }
     }
   }
@@ -10111,7 +10201,14 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
     // de teto baixo segue barrado, como deve.
     // Preco do post (quando vai substituir o nosso) entra na medida do piso: o
     // desconto que a oferta anuncia e o do numero que vai ao ar.
-    const _precoPost = precoDoPostParaOferta(texto, p, r, _umProdutoSo);
+    const _precoPostLido = precoDoPostParaOferta(texto, p, r, _umProdutoSo);
+    // SEM CARD NO AUTO-ENVIO (03/12/2026): preco do post que antes trocava o
+    // nosso e segurava a oferta em card e IGNORADO — vale o preco confirmado da
+    // loja, e piso, filtro de preco e mensagem passam a usar ele. Centavos,
+    // Programe e Poupe e "antes do cupom" (retem:false) seguem como eram;
+    // versao editada de post continua indo ao operador.
+    const _precoPost = (SEM_CARD_OFERTA && _precoPostLido?.retem && !opcoes.edicao)
+      ? { ..._precoPostLido, aplicar: false, retem: false, ignorado: true } : _precoPostLido;
     const _precoGate = _precoPost?.aplicar ? _precoPost.declarado : Number(r.precoFinal);
     const _descEfetivo = (Number(p.preco) > 0 && _precoGate > 0 && _precoGate < p.preco)
       ? Math.round((1 - _precoGate / p.preco) * 100) : 0;
@@ -10138,6 +10235,12 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
     // pelo preco cheio. Aviso ao operador, sem travar o envio.
     // Codigo que a pagina do produto confirmou (cupom do anuncio da Amazon,
     // 18/11/2026) nao e "cupom fora da base": ja entrou no preco.
+    // Cupom citado no post e confirmado na pagina entra na base (03/12/2026):
+    // Amazon aqui; Mercado Livre ja vem cadastrado do pipeline (r.cupomAprendido).
+    try {
+      const _apr = cadastrarCupomConfirmadoNaPagina(p, r) || r.cupomAprendido || null;
+      if (_apr) avisarCupomAprendido(_apr, p, jid).catch(() => {});
+    } catch (e) { /* cadastro de cupom nunca segura o pipeline */ }
     const _cupSemBase = cupomCitadoDesconhecido(p.loja, texto)
       .filter(x => !(r.cupom?.pagina && String(r.cupom.codigo || '').toUpperCase() === x));
     // Regra da operacao: oferta com cupom nao rastreado (citado no post ou
@@ -10322,6 +10425,7 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
         diferencaPct: _precoPost.diferencaPct, rotulado: _precoPost.rotulado,
         aplicado: false, foraDaFaixa: !!_precoPost.foraDaFaixa, retem: _precoPost.retem !== false,
         programeEPoupe: !!_precoPost.programeEPoupe,
+        ...(_precoPost.ignorado ? { ignorado: true } : {}),
       };
       if (_precoPost.aplicar) {
         try {
@@ -10345,6 +10449,10 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
           oferta.precoDoPost.falha = e.message;
           console.warn('[PRECO-POST] #' + oferta.id + ' remontagem falhou: ' + e.message);
         }
+      } else if (_precoPost.ignorado) {
+        console.log('[PRECO-POST] #' + oferta.id + ' ' + (p.asin || '?') + ' — post R$ '
+          + _precoPost.declarado + ' x loja R$ ' + _precoPost.calculado
+          + ' (' + (_precoPost.diferencaPct > 0 ? '+' : '') + _precoPost.diferencaPct + '%): segue com o preco da loja, sem card.');
       } else {
         console.log('[PRECO-POST] #' + oferta.id + ' ' + (p.asin || '?') + ' — post R$ '
           + _precoPost.declarado + ' fora da faixa contra R$ ' + _precoPost.calculado + ', mantido o da loja.');
@@ -10455,10 +10563,37 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
         + (_vezes > 1 ? ' (repeticao: ' + _vezes + ' vezes em 24 h)' : '') + ' — ' + oferta.motivoFila);
       continue;
     }
-    const _elegivelAuto = autoEnvioModoOferta() === 'on' && !_seguraPorPreco && !oferta.cupomForaDaBase
-        && !_filtro?.bloqueia
+    // ── SEM CARD NO AUTO-ENVIO (03/12/2026, decisao do Davi) ──
+    // Cupom que nao deu para confirmar e preco do post nao seguram mais a
+    // oferta: ela segue com o preco da loja e ja passou pelo piso e pelo filtro
+    // acima. Edicao de post e queda anormal continuam indo ao operador.
+    const _semCard = SEM_CARD_OFERTA && !opcoes.edicao && autoEnvioModoOferta() === 'on';
+    // Preco so do texto do grupo (Magalu): nao ha preco para conferir.
+    if (_semCard && _seguraPorPreco && !_filtro?.bloqueia) {
+      oferta.status = 'rejeitado';
+      oferta.motivoFila = 'preco so do texto do grupo, sem confirmacao da loja';
+      oferta.descartadaSemCard = true;
+      filaPendentes.unshift(oferta);
+      salvarFila();
+      console.log('[SEMCARD] Oferta #' + oferta.id + ' ' + (p.asin || '?') + ' DESCARTADA — ' + oferta.motivoFila);
+      continue;
+    }
+    const _semPendenciaDeCard = !oferta.cupomForaDaBase
         && !oferta.cupomAmbiguo && !oferta.cupomResgatePendente && !oferta.cupomPaginaAusente
-        && !oferta.precoDivergente && !oferta.precoDoPost?.retem && !oferta.revisaoDeEdicao;
+        && !oferta.precoDivergente && !oferta.precoDoPost?.retem;
+    const _elegivelAuto = autoEnvioModoOferta() === 'on' && !_seguraPorPreco
+        && !_filtro?.bloqueia && !oferta.revisaoDeEdicao
+        && (_semCard || _semPendenciaDeCard);
+    if (_elegivelAuto && !_semPendenciaDeCard) {
+      oferta.semCardMotivo =
+          oferta.cupomForaDaBase ? 'cupom fora da base'
+        : oferta.cupomAmbiguo ? 'post cita varios cupons e nenhum e do bloco deste link'
+        : oferta.cupomResgatePendente ? 'cupom de resgate: ' + oferta.cupomResgatePendente.motivo
+        : oferta.cupomPaginaAusente ? 'cupom citado nao esta mais na pagina'
+        : 'post anuncia R$ ' + (oferta.precoDivergente?.declarado ?? '?') + ' e calculamos R$ ' + (oferta.precoDivergente?.calculado ?? '?');
+      console.log('[SEMCARD] #' + oferta.id + ' ' + (p.asin || '?') + ' segue sem card pelo preco da loja (R$ '
+        + (oferta.dadosExtraidos.precoFinal ?? p.preco) + ') — ' + oferta.semCardMotivo);
+    }
     // ── REPETICAO DE GRUPO-FONTE (24/11/2026, aprovado pelo Davi) ──
     // O dedup do radar so olha 24 h. Em 23/11 sairam 29 produtos que ja tinham
     // ido aos grupos nos 15 dias anteriores pelo mesmo preco ou mais caro
@@ -10518,16 +10653,45 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
       console.log('[NOTA] Oferta #' + oferta.id + ' ' + (p.asin || '?') + ' DESCARTADA — ' + _nota.motivo);
       continue;
     }
+    // Fonte dedicada a um nicho (Baby, Bebidas, Ferramentas) com produto que o
+    // classificador nao confirmou no nicho: antes virava card "fora do nicho?".
+    // Agora sai so nos grupos gerais — e, se so tinha passado pelo rigor mais
+    // leve do nicho, e descartada (03/12/2026, SEM CARD NO AUTO-ENVIO).
+    let _soGerais = false;
+    if (_elegivelAuto && _semCard) {
+      try {
+        const _rt = rotaDeRoteamento(oferta);
+        const _nf = nichoDaFonte(_rt.fonte);
+        if (_nf && trilhas().length && !destinosDaOferta(_rt).length
+            && !(_rt.nichoBarrado && _rt.nichoBarrado === _nf)) {
+          if (_filtro?.soNicho || !destinosGerais().length) {
+            oferta.status = 'rejeitado';
+            oferta.motivoFila = 'fora do nicho ' + _nf + ' (fonte dedicada ao nicho)'
+              + (_filtro?.soNicho ? ' e so passou pelo rigor do nicho no filtro de preco' : ' e nao ha grupo geral');
+            oferta.descartadaSemCard = true;
+            filaPendentes.unshift(oferta);
+            salvarFila();
+            console.log('[SEMCARD] Oferta #' + oferta.id + ' ' + (p.asin || '?') + ' DESCARTADA — ' + oferta.motivoFila);
+            continue;
+          }
+          _soGerais = true;
+          oferta.semCardMotivo = (oferta.semCardMotivo ? oferta.semCardMotivo + ' · ' : '')
+            + 'fora do nicho ' + _nf + ': so nos gerais';
+          console.log('[SEMCARD] #' + oferta.id + ' ' + (p.asin || '?') + ' fora do nicho ' + _nf
+            + (_rt.categoria && _rt.categoriaConfiavel ? ' (leu ' + _rt.categoria + ')' : '') + ' — vai so aos grupos gerais.');
+        }
+      } catch (e) { /* roteamento nunca segura o pipeline por erro */ }
+    }
     if (_elegivelAuto) {
       try {
         // Passou so pelo rigor do nicho (ex.: Bebidas no moderado): sai so nos
         // grupos do nicho; os gerais seguem com o rigor total (18/11/2026).
-        const _soNicho = _filtro?.soNicho && _filtro.nicho
+        const _soNicho = _soGerais ? { forcarGerais: true } : _filtro?.soNicho && _filtro.nicho
           ? { categoriaNicho: _filtro.nicho, somenteNicho: true } : {};
         if (_soNicho.somenteNicho) console.log('[FILTRO] #' + oferta.id + ' ' + (p.asin || '?') + ' — passou no rigor do nicho '
           + _filtro.nicho + ' (' + _filtro.vetarNicho + '): so nos grupos do nicho — ' + (_filtro.motivo || ''));
         const r = await enviarOfertaParaDestinos(oferta.mensagemFormatada, null, oferta,
-          { revalidarPreco: true, ..._soNicho, aplicarNota: !!_nota?.trilhasBarradas?.length });
+          { revalidarPreco: true, ..._soNicho, aplicarNota: !_soGerais && !!_nota?.trilhasBarradas?.length });
         oferta.status = 'enviado';
         oferta.enviadoEm = new Date().toISOString();
         oferta.gruposEnviados = r.enviados;
