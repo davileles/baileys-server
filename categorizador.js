@@ -275,6 +275,7 @@ function porTitulo(titulo) {
       _p: Number(def.prioridade) || 0,
       _f: c.forte ? 1 : 0,
       _n: positivas.length + marcas.length * 2,
+      forte: !!c.forte,
     };
     if (c.forte && !marcas.length) cand.sinal = 'titulo-forte:' + normSing(keywordsFortesDe(id, def).find(k => contemTermo(t, k)) || positivas[0]);
     if (!melhor || melhor.categoria === null
@@ -290,7 +291,12 @@ function porTitulo(titulo) {
 // Widi Care Jubinha Shampoo" tem trilha Beleza > Cuidados com o Cabelo e virava
 // beleza_higiene, embora o titulo diga Infantil (prioridade maior). Quando o
 // titulo casa com prateleira de prioridade MAIOR que a da trilha, vale o
-// titulo. Prioridade igual ou menor: segue a trilha, como antes.
+// titulo. Palavra forte da prateleira no titulo (campo keywordsFortes da
+// taxonomia, ex.: tequila, whisky) vence trilha de prioridade IGUAL (regra do
+// Davi, 04/12/2026: "tequila, pelo proprio nome, ja vai para Bebidas"). O
+// bloqueio da propria prateleira continua valendo porque quem decide e o
+// porTitulo ("taca de vinho" fica indefinida, t.categoria null, e a trilha
+// fica). Prioridade menor, ou igual sem palavra forte: segue a trilha.
 function tituloDePrioridadeMaior(r, titulo, caminho) {
   if (!r || !r.categoria || !titulo) return null;
   const t = porTitulo(titulo);
@@ -298,7 +304,7 @@ function tituloDePrioridadeMaior(r, titulo, caminho) {
   const defT = _taxo.categorias?.[t.categoria] || {};
   const pT = Number(defT.prioridade) || 0;
   const pR = Number(_taxo.categorias?.[r.categoria]?.prioridade) || 0;
-  if (!(pT > pR)) return null;
+  if (!(pT > pR || (pT === pR && t.forte === true))) return null;
   // segmentosBloqueio da prateleira prioritaria continua valendo contra a trilha
   const segs = String(caminho || '').split('>').map(s => normSing(s)).filter(Boolean);
   const bloq = (defT.segmentosBloqueio || []).map(normSing);
