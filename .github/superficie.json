@@ -256,7 +256,8 @@
         "function _gmContarRemocaoTico(",
         "remocaoSoTico: true",
         "app.get('/memoria'",
-        "function _gravarShardsMembros("
+        "function _gravarShardsMembros(",
+        "function retirarCupomNaoCitado("
       ]
     },
     "radar-awin.js": {

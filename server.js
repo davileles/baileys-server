@@ -96,6 +96,7 @@ import {
   lerPrecoAVista, diagnosticarAVista, estadoAVista,
   precosDeclaradosNoTexto, RE_PRECO_EXPLICADO, precoPorDoPost,
   ajustesOfertaCtx, normalizarAjustesOferta, registrarRefUltimoEnvio,
+  textoCitaCodigo, precoAnunciadoDe,
 } from './radar-amazon.js';
 
 // ── CATEGORIZACAO DE PRODUTO (grupos de nicho) ────────────────────────────────
@@ -9087,6 +9088,13 @@ const SEM_CARD_POST_MAX_PCT = (() => {
   const n = Number(process.env.SEM_CARD_POST_MAX_PCT ?? 10);
   return Number.isFinite(n) && n >= 0 ? n : 10;
 })();
+// Cupom da base que o post NAO cita e que deixa o nosso preco mais de N% ABAIXO
+// do preco do post (04/12/2026): o cupom sai e a oferta segue pelo preco da
+// loja. Ver retirarCupomNaoCitado. 0 desliga.
+const SEM_CARD_CUPOM_NAO_CITADO_PCT = (() => {
+  const n = Number(process.env.SEM_CARD_CUPOM_NAO_CITADO_PCT ?? 5);
+  return Number.isFinite(n) && n >= 0 ? n : 5;
+})();
 
 // ── CUPOM CONFIRMADO NA PAGINA ENTRA NA BASE (03/12/2026, decisao do Davi) ───
 // Post cita um codigo que a base nao tem e a pagina do produto confirma o cupom
@@ -9350,6 +9358,57 @@ function precoDoPostParaOferta(texto, p, r, umProdutoSo) {
     return { ...base, aplicar: false, retem: true, foraDaFaixa: true };
   }
   return { ...base, aplicar: true, retem: true };
+}
+
+// ── CUPOM NAO CITADO QUE DERRUBA O PRECO ABAIXO DO POST (04/12/2026) ─────────
+// Sem card (03/12), a oferta segue com o NOSSO preco quando post e loja
+// divergem. Faltava o caso inverso: o pipeline aplicou um cupom da base que o
+// post nao cita e o nosso preco ficou bem ABAIXO do anunciado no post — quase
+// sempre cupom com teto ou que nao vale para o produto. #62129 (ML
+// MLB62596592): loja R$ 1.423, PRECINHO (30%) da base -> divulgariamos
+// R$ 996,10 com o post anunciando R$ 1.317. Tambem #62121 (post 113,59 x nosso
+// 98,57) e #62004 Amazon (post 25,19 x nosso 22,39).
+// Regra: SEM_CARD_OFERTA ligado, nao e edicao, preco do post lido (nao igual,
+// nao "antes do cupom", nao centavos, nao Programe e Poupe), cupom com codigo
+// que nao veio confirmado pela pagina (r.cupom.pagina) nem e de resgate, codigo
+// nao citado no post e post > nosso x (1 + SEM_CARD_CUPOM_NAO_CITADO_PCT%).
+// Entao o cupom sai de r (cupom, precoFinal, precoAnunciado) e a mensagem e
+// refeita pelo MESMO formatador da loja que o pipeline usou (sem opcoes alem
+// do cupom, como no processarTexto*), agora sem cupom. Roda antes da serie,
+// do piso, do preco do post, do filtro e da nota: todos passam a ver o preco
+// de etiqueta. Devolve null (nada feito), {retirado} ou {erro} (nao deu para
+// refazer a mensagem: quem chama descarta a oferta).
+function retirarCupomNaoCitado(texto, p, r, umProdutoSo, opcoes = {}) {
+  if (!SEM_CARD_OFERTA || !(SEM_CARD_CUPOM_NAO_CITADO_PCT > 0) || opcoes.edicao) return null;
+  const c = r?.cupom;
+  const codigo = String(c?.codigo || '').trim();
+  if (!c || !codigo || c.pagina || c.resgate) return null;
+  const lido = precoDoPostParaOferta(texto, p, r, umProdutoSo);
+  if (!lido || lido.igual || lido.antesDoCupom || lido.quaseIgual || lido.programeEPoupe) return null;
+  if (textoCitaCodigo(texto, codigo)) return null;
+  const declarado = Number(lido.declarado), calculado = Number(lido.calculado);
+  if (!(declarado > 0) || !(calculado > 0)) return null;
+  if (!(declarado > calculado * (1 + SEM_CARD_CUPOM_NAO_CITADO_PCT / 100))) return null;
+  const tipo = p.loja === 'Shopee' ? 'oferta_shopee'
+             : p.loja === 'Mercado Livre' ? 'oferta_ml' : 'oferta_amazon';
+  let mensagem;
+  try {
+    mensagem = formatarOfertaDaLoja(tipo, p, { cupom: null });
+  } catch (e) {
+    return { erro: e.message, codigo, declarado, calculado };
+  }
+  if (!String(mensagem || '').trim()) return { erro: 'mensagem vazia', codigo, declarado, calculado };
+  const abaixoPct = Math.round((1 - calculado / declarado) * 1000) / 10;
+  r.cupomRetirado = { codigo, declarado, calculado, abaixoPct, cupom: c };
+  r.cupom = null;
+  r.precoFinal = p.preco;
+  if (r.precoAnunciado !== undefined) {
+    try { r.precoAnunciado = precoAnunciadoDe(p, null); } catch { r.precoAnunciado = p.preco; }
+  }
+  r.mensagem = mensagem;
+  const loja = Math.round(Number(r.precoAnunciado ?? r.precoFinal ?? p.preco) * 100) / 100;
+  r.cupomRetirado.loja = loja;
+  return { retirado: true, codigo, declarado, calculado, abaixoPct, loja };
 }
 
 const AVISOS_PRECO_DIVERGENTE = new Map();
@@ -10151,6 +10210,19 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
     }
     const p = r.produto;
 
+    // Cupom da base nao citado no post que deixa o nosso preco bem abaixo do
+    // post (04/12/2026): sai antes da serie, do piso, do filtro e da nota.
+    let _cupomRetirado = null;
+    try { _cupomRetirado = retirarCupomNaoCitado(texto, p, r, _umProdutoSo, opcoes); }
+    catch (e) { console.warn('[SEMCARD] ' + (p?.asin || '?') + ' falha ao conferir cupom nao citado: ' + e.message); }
+    if (_cupomRetirado?.erro) {
+      console.log('[SEMCARD] ' + (p.asin || '?') + ' DESCARTADA — cupom ' + _cupomRetirado.codigo
+        + ' nao citado e preco ' + String(Math.round((1 - _cupomRetirado.calculado / _cupomRetirado.declarado) * 1000) / 10).replace('.', ',')
+        + '% abaixo do post (R$ ' + _cupomRetirado.declarado + ' x R$ ' + _cupomRetirado.calculado
+        + '); nao deu para refazer a mensagem sem o cupom: ' + _cupomRetirado.erro);
+      continue;
+    }
+
     // ── SERIE DE PRECOS ───────────────────────────────────────────────────
     // Dentro da janela tambem se le: o dado ja esta na mao, e a serie fica com
     // pontos intradiarios que a varredura horaria sozinha nao pega.
@@ -10337,6 +10409,14 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
       tenant: tenantContexto() || TENANT_PADRAO,
       timestamp: new Date().toISOString(),
     };
+    if (_cupomRetirado?.retirado) {
+      oferta.cupomRetirado = { codigo: _cupomRetirado.codigo, declarado: _cupomRetirado.declarado,
+        calculado: _cupomRetirado.calculado, loja: _cupomRetirado.loja };
+      console.log('[SEMCARD] #' + oferta.id + ' ' + (p.asin || '?') + ' cupom ' + _cupomRetirado.codigo
+        + ' retirado — post anuncia R$ ' + _cupomRetirado.declarado + ' e com o cupom dariamos R$ '
+        + _cupomRetirado.calculado + ' (' + String(_cupomRetirado.abaixoPct).replace('.', ',')
+        + '% abaixo); segue pelo preco da loja R$ ' + _cupomRetirado.loja);
+    }
 
     // ── CATEGORIA DO PRODUTO (grupos de nicho) ─────────────────────────────
     // A classificacao entra na oferta ANTES de qualquer decisao de destino:
