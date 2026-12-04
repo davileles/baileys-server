@@ -9370,7 +9370,8 @@ function precoDoPostParaOferta(texto, p, r, umProdutoSo) {
 // 98,57) e #62004 Amazon (post 25,19 x nosso 22,39).
 // Regra: SEM_CARD_OFERTA ligado, nao e edicao, preco do post lido (nao igual,
 // nao "antes do cupom", nao centavos, nao Programe e Poupe), cupom com codigo
-// que nao veio confirmado pela pagina (r.cupom.pagina) nem e de resgate, codigo
+// que nao veio confirmado pela pagina (r.cupom.pagina da Amazon, r.cupom.daPagina
+// do anuncio do ML) nem e de resgate, codigo
 // nao citado no post e post > nosso x (1 + SEM_CARD_CUPOM_NAO_CITADO_PCT%).
 // Entao o cupom sai de r (cupom, precoFinal, precoAnunciado) e a mensagem e
 // refeita pelo MESMO formatador da loja que o pipeline usou (sem opcoes alem
@@ -9382,7 +9383,7 @@ function retirarCupomNaoCitado(texto, p, r, umProdutoSo, opcoes = {}) {
   if (!SEM_CARD_OFERTA || !(SEM_CARD_CUPOM_NAO_CITADO_PCT > 0) || opcoes.edicao) return null;
   const c = r?.cupom;
   const codigo = String(c?.codigo || '').trim();
-  if (!c || !codigo || c.pagina || c.resgate) return null;
+  if (!c || !codigo || c.pagina || c.daPagina || c.resgate) return null;
   const lido = precoDoPostParaOferta(texto, p, r, umProdutoSo);
   if (!lido || lido.igual || lido.antesDoCupom || lido.quaseIgual || lido.programeEPoupe) return null;
   if (textoCitaCodigo(texto, codigo)) return null;
