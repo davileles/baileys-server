@@ -13,7 +13,10 @@
 //   idade do post na fonte (0 ate 10 min; -20 aos 45 min)          ate -20
 //   produto que ja rendeu (EPC do ledger, 20+ cliques)             ate +10
 //
-// Modo 'sombra' (padrao): calcula, grava e nao barra nada. Modo 'ativo': oferta
+// Modo 'sombra': calcula, grava e nao barra nada. Desde 04/12/2026 (decisao do
+// Davi) a nota roda em 'ativo' com geral 60, aplicado UMA vez no carregamento
+// pela calibragem CALIBRAGEM_NOTA; depois a rota /mkt/notas/config manda.
+// Modo 'ativo': oferta
 // que ia sair sozinha so sai nas trilhas em que passou; se nao passou em
 // nenhuma, e descartada com o motivo. Envio manual, card aprovado, cupom, lista,
 // monitor de precos e Awin nunca passam por aqui.
@@ -34,7 +37,13 @@ export const NOTA_PADRAO = {
   minNichoPadrao: 40,           // trilha de nicho sem valor proprio
   minNicho: {},                 // { <categoria>: nota }
   janelaFontesH: 6,             // janela para contar outras fontes com o mesmo produto
+  calibragem: '',               // ultima calibragem unica aplicada no boot (CALIBRAGEM_NOTA)
 };
+
+// Calibragem unica (04/12/2026, decisao do Davi): modo ativo e geral 60. Roda
+// uma vez por volume; o campo calibragem fica gravado e a config editada pela
+// rota depois disso nao e sobrescrita.
+const CALIBRAGEM_NOTA = '2026-12-04';
 
 export const PESOS_NOTA = {
   base: 50,
@@ -72,6 +81,7 @@ function normalizarCfg(b = {}, base = NOTA_PADRAO) {
   out.minGeralProdutoNicho = num(b.minGeralProdutoNicho, 0, 100, out.minGeralProdutoNicho);
   out.minNichoPadrao = num(b.minNichoPadrao, 0, 100, out.minNichoPadrao);
   out.janelaFontesH = num(b.janelaFontesH, 1, 48, out.janelaFontesH);
+  if (typeof b.calibragem === 'string') out.calibragem = b.calibragem;
   if (b.minNicho && typeof b.minNicho === 'object') {
     for (const [k, v] of Object.entries(b.minNicho)) {
       const cat = String(k || '').trim();
@@ -86,7 +96,13 @@ function normalizarCfg(b = {}, base = NOTA_PADRAO) {
 
 export function carregarNotaOferta() {
   _cfg = normalizarCfg(lerJson(ARQ_CFG, {}), NOTA_PADRAO);
-  const r = lerJson(ARQ_REG, []);
+  if (_cfg.calibragem !== CALIBRAGEM_NOTA) {
+    _cfg = { ..._cfg, modo: 'ativo', minGeral: Math.max(Number(_cfg.minGeral) || 0, 60), calibragem: CALIBRAGEM_NOTA };
+    try { gravarAtomico(ARQ_CFG, _cfg); }
+    catch (e) { console.warn('[NOTA] Falha ao gravar a calibragem ' + CALIBRAGEM_NOTA + ':', e.message); }
+    console.log('[NOTA] Calibragem 2026-12-04 aplicada: modo ativo, geral 60.');
+  }
+  const r =lerJson(ARQ_REG, []);
   _reg = Array.isArray(r) ? r : [];
   podarRegistros();
   console.log('[NOTA] Config carregada: modo ' + _cfg.modo + ', geral ' + _cfg.minGeral

@@ -286,6 +286,26 @@ function porTitulo(titulo) {
   return melhor;
 }
 
+// Titulo de prateleira prioritaria vence a trilha (04/12/2026): "Kit Infantil
+// Widi Care Jubinha Shampoo" tem trilha Beleza > Cuidados com o Cabelo e virava
+// beleza_higiene, embora o titulo diga Infantil (prioridade maior). Quando o
+// titulo casa com prateleira de prioridade MAIOR que a da trilha, vale o
+// titulo. Prioridade igual ou menor: segue a trilha, como antes.
+function tituloDePrioridadeMaior(r, titulo, caminho) {
+  if (!r || !r.categoria || !titulo) return null;
+  const t = porTitulo(titulo);
+  if (!t || !t.categoria || t.categoria === r.categoria) return null;
+  const defT = _taxo.categorias?.[t.categoria] || {};
+  const pT = Number(defT.prioridade) || 0;
+  const pR = Number(_taxo.categorias?.[r.categoria]?.prioridade) || 0;
+  if (!(pT > pR)) return null;
+  // segmentosBloqueio da prateleira prioritaria continua valendo contra a trilha
+  const segs = String(caminho || '').split('>').map(s => normSing(s)).filter(Boolean);
+  const bloq = (defT.segmentosBloqueio || []).map(normSing);
+  if (segs.some(s => bloq.includes(s))) return null;
+  return { ...t, sinal: t.sinal + ' > trilha:' + r.categoria };
+}
+
 /**
  * Classifica um produto. Nunca lanca e nunca faz rede.
  * @returns {{categoria: string|null, confianca: number, sinal: string, nome: string|null}}
@@ -303,13 +323,21 @@ export function classificarProduto({ titulo, asin, loja, trilha } = {}) {
     const _trilha = typeof trilha === 'string' ? trilha : (trilha?.caminho || '');
     if (_trilha) {
       const r = porTrilha(_trilha);
-      if (r) return { ...r, nome: _taxo.categorias[r.categoria]?.nome || r.categoria };
+      if (r) {
+        const alt = tituloDePrioridadeMaior(r, titulo, _trilha);
+        if (alt) return { ...alt, nome: _taxo.categorias[alt.categoria]?.nome || alt.categoria };
+        return { ...r, nome: _taxo.categorias[r.categoria]?.nome || r.categoria };
+      }
     }
 
     // 1. Trilha em cache — a fonte mais confiavel que existe hoje.
     if (asin && _cache[asin]) {
       const r = porTrilha(_cache[asin].caminho);
-      if (r) return { ...r, nome: _taxo.categorias[r.categoria]?.nome || r.categoria };
+      if (r) {
+        const alt = tituloDePrioridadeMaior(r, titulo, _cache[asin].caminho);
+        if (alt) return { ...alt, nome: _taxo.categorias[alt.categoria]?.nome || alt.categoria };
+        return { ...r, nome: _taxo.categorias[r.categoria]?.nome || r.categoria };
+      }
     }
 
     // 2. Titulo.

@@ -10778,6 +10778,24 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
             console.log('[SEMCARD] Oferta #' + oferta.id + ' ' + (p.asin || '?') + ' DESCARTADA — ' + oferta.motivoFila);
             continue;
           }
+          // Barra do "fora do nicho" (04/12/2026, aprovado pelo Davi): em 04/12
+          // sairam 31 ofertas nos 30 grupos gerais por esse caminho, com qualquer
+          // nota. Agora so vai aos gerais com a mesma nota exigida de produto de
+          // nicho na trilha geral (minGeralProdutoNicho, 75). Abaixo disso e
+          // descartada sem card. FORA_NICHO_NOTA_MIN troca o corte (0 desliga);
+          // nota desligada (modo off) = sem barra.
+          const _minFora = process.env.FORA_NICHO_NOTA_MIN !== undefined && process.env.FORA_NICHO_NOTA_MIN !== ''
+            ? Number(process.env.FORA_NICHO_NOTA_MIN) : Number(configNotaOferta().minGeralProdutoNicho);
+          if (_minFora > 0 && _nota && Number.isFinite(_nota.nota) && _nota.nota < _minFora) {
+            oferta.status = 'rejeitado';
+            oferta.motivoFila = 'fora do nicho ' + _nf + ' (fonte dedicada ao nicho) e nota ' + _nota.nota
+              + ' abaixo de ' + _minFora + ' para ir aos gerais';
+            oferta.descartadaSemCard = true;
+            filaPendentes.unshift(oferta);
+            salvarFila();
+            console.log('[SEMCARD] Oferta #' + oferta.id + ' ' + (p.asin || '?') + ' DESCARTADA — ' + oferta.motivoFila);
+            continue;
+          }
           _soGerais = true;
           oferta.semCardMotivo = (oferta.semCardMotivo ? oferta.semCardMotivo + ' · ' : '')
             + 'fora do nicho ' + _nf + ': so nos gerais';
