@@ -6037,6 +6037,21 @@ function resumoRotaOferta(o) {
 // Janela da trava de repeticao das ofertas de grupo-fonte (24/11/2026).
 const REENVIO_FONTE_DIAS = process.env.REENVIO_FONTE_DIAS !== undefined
   ? Number(process.env.REENVIO_FONTE_DIAS) : 15;
+// Janela propria por nicho (06/12/2026, aprovado pelo Davi): em 05/12, 13 das
+// 22 ofertas barradas por repeticao eram bebidas. Env no formato
+// "bebidas:7,infantil:10" (nicho:dias, pares invalidos ignorados); sem a env,
+// {bebidas:7}; env vazia = sem excecao por nicho. 0 dias = sem trava no nicho.
+const REENVIO_FONTE_DIAS_NICHO = (() => {
+  const bruto = process.env.REENVIO_FONTE_DIAS_NICHO;
+  if (bruto === undefined) return { bebidas: 7 };
+  const out = {};
+  for (const par of String(bruto).split(',')) {
+    const [k, v] = par.split(':').map(s => (s || '').trim());
+    const n = Number(v);
+    if (k && v !== '' && Number.isFinite(n) && n >= 0) out[k.toLowerCase()] = n;
+  }
+  return out;
+})();
 const REPETIDA_GRUPO_MIN = process.env.REPETIDA_GRUPO_MIN !== undefined
   ? Number(process.env.REPETIDA_GRUPO_MIN) : 30;
 const _envioRecenteGrupo = new Map();   // chave|jid -> ts
@@ -9095,6 +9110,14 @@ const SEM_CARD_CUPOM_NAO_CITADO_PCT = (() => {
   const n = Number(process.env.SEM_CARD_CUPOM_NAO_CITADO_PCT ?? 5);
   return Number.isFinite(n) && n >= 0 ? n : 5;
 })();
+// Mercado Livre sem historico de preco (06/12/2026, aprovado pelo Davi): em
+// 05/12, 46 das 48 ofertas do ML enviadas nao tinham serie para o filtro julgar
+// e sairam so pelo desconto do post (algumas com 5% e 8%). Oferta do ML que ia
+// sair sozinha sem serie julgavel so sai com desconto >= N%. 0 desliga.
+const ML_SEM_HISTORICO_DESC_MIN_PCT = (() => {
+  const n = Number(process.env.ML_SEM_HISTORICO_DESC_MIN_PCT ?? 25);
+  return Number.isFinite(n) && n >= 0 ? n : 25;
+})();
 
 // ── CUPOM CONFIRMADO NA PAGINA ENTRA NA BASE (03/12/2026, decisao do Davi) ───
 // Post cita um codigo que a base nao tem e a pagina do produto confirma o cupom
@@ -10706,11 +10729,16 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
     // oferta que ia sair sozinha e ja saiu em REENVIO_FONTE_DIAS (15) a preco
     // igual ou menor (tolerancia de 1%) e descartada sem card. Edicao de post e
     // aprovacao manual nao passam por aqui. REENVIO_FONTE_DIAS=0 desliga.
+    // Janela por nicho (06/12/2026, aprovado pelo Davi): o nicho do produto
+    // (_filtro.nicho) usa REENVIO_FONTE_DIAS_NICHO (bebidas 7d) se existir;
+    // 0 no nicho = sem trava para aquela oferta.
     if (_elegivelAuto && !opcoes.edicao && REENVIO_FONTE_DIAS > 0 && p.asin) {
       try {
+        const _diasRep = (_filtro?.nicho && Number.isFinite(REENVIO_FONTE_DIAS_NICHO[_filtro.nicho]))
+          ? REENVIO_FONTE_DIAS_NICHO[_filtro.nicho] : REENVIO_FONTE_DIAS;
         const _pAgora = _precoGate > 0 ? _precoGate : Number(p.preco);
-        const _rep = Number.isFinite(_pAgora) && _pAgora > 0
-          ? enviosRecentesDoProduto(p.asin, REENVIO_FONTE_DIAS)
+        const _rep = _diasRep > 0 && Number.isFinite(_pAgora) && _pAgora > 0
+          ? enviosRecentesDoProduto(p.asin, _diasRep)
               .filter(e => _pAgora >= e.preco * 0.99)
               .sort((a, b) => a.preco - b.preco)[0]
           : null;
@@ -10718,7 +10746,7 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
           const _dd = Math.max(0, Math.floor((Date.now() - Date.parse(_rep.em)) / 86400000));
           oferta.status = 'rejeitado';
           oferta.motivoFila = 'ja enviado ha ' + _dd + 'd a R$ ' + _rep.preco.toFixed(2).replace('.', ',')
-            + ' (mesmo preco ou menor; janela ' + REENVIO_FONTE_DIAS + 'd)';
+            + ' (mesmo preco ou menor; janela ' + _diasRep + 'd)';
           oferta.descartadaPorRepeticao = true;
           filaPendentes.unshift(oferta);
           salvarFila();
@@ -10727,6 +10755,28 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
           continue;
         }
       } catch (e) { /* trava de repeticao nunca segura o pipeline por erro */ }
+    }
+    // ── MERCADO LIVRE SEM HISTORICO (06/12/2026, aprovado pelo Davi) ──
+    // O ML nao tem fonte externa de historico (Keepa/Descontinho): oferta do ML
+    // que ia sair sozinha, com o filtro ativo e sem serie julgavel, so sai com
+    // desconto >= ML_SEM_HISTORICO_DESC_MIN_PCT (25). Erro do filtro nunca
+    // derruba oferta; deal relampago fica de fora. 0 desliga.
+    if (_elegivelAuto && !opcoes.edicao && ML_SEM_HISTORICO_DESC_MIN_PCT > 0
+        && p.loja === 'Mercado Livre' && !p.ehDeal) {
+      try {
+        if (_filtro && _filtro.modo === 'ativo' && !_filtro.julgavel
+            && !String(_filtro.motivo || '').startsWith('erro')
+            && Number.isFinite(_descGate) && _descGate < ML_SEM_HISTORICO_DESC_MIN_PCT) {
+          oferta.status = 'rejeitado';
+          oferta.motivoFila = 'Mercado Livre sem historico de preco e desconto de ' + _descGate
+            + '% abaixo de ' + ML_SEM_HISTORICO_DESC_MIN_PCT + '%';
+          oferta.descartadaSemHistorico = true;
+          filaPendentes.unshift(oferta);
+          salvarFila();
+          console.log('[SEMHIST] Oferta #' + oferta.id + ' ' + (p.asin || '?') + ' DESCARTADA — ' + oferta.motivoFila);
+          continue;
+        }
+      } catch (e) { /* trava de ML sem historico nunca segura o pipeline por erro */ }
     }
     // ── NOTA DA OFERTA (18/11/2026, nota-oferta.js) ──
     // Nota de 0 a 100 na hora da captura, sem fila e sem teto por hora. Em

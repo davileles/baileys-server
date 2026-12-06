@@ -118,6 +118,7 @@ function itensMonitorados({ comCaptura = false } = {}) {
 // aprovaria.
 const CFG_PADRAO = {
   ativo: false,
+  calibragemRegras: '',   // ultima calibragem unica das regras aplicada no boot (CALIBRAGEM_REGRAS)
   // Curadoria que aprende: cada recusa na fila pede motivo, e o motivo pode
   // virar regra (termo no nome, produto, loja) — o candidato seguinte que bater
   // na regra e reprovado com 'evitado: ...' antes de gastar leitura.
@@ -346,8 +347,13 @@ const CFG_PADRAO = {
   // integralmente o padrao.
   regras: {
     padrao: {
-      quedaMinPct: 12,        // queda minima contra a mediana de 30 dias
+      quedaMinPct: 10,        // queda minima contra a mediana de 30 dias (12 -> 10 em 06/12/2026, aprovado pelo Davi)
       quedaMinReais: 15,      // e tambem em valor absoluto (30% de R$ 40 nao move ninguem)
+      // Piso em reais proporcional (06/12/2026, aprovado pelo Davi): o piso
+      // efetivo e o MENOR entre quedaMinReais e este % do preco de referencia —
+      // produto barato precisa de 12% de queda em vez de R$ 15 fixos. 0 = piso
+      // fixo como antes.
+      quedaMinReaisPct: 12,
       exigirMinimo90d: true,  // so dispara no menor patamar recente
       toleranciaMinimoPct: 2, // "empatar" com o minimo conta como minimo
       maturidadeMinDias: 5,   // dias distintos de serie antes de poder disparar
@@ -871,8 +877,25 @@ export async function restaurarShardsDePrecos(meses = null) {
   return { meses: alvos, baixados: ok, produtos: Object.keys(_hist).length };
 }
 
+// Calibragem unica das regras (06/12/2026, aprovado pelo Davi): queda minima
+// 12% -> 10% no padrao e no Infantil (Bebidas e Ferramentas seguem em 15%).
+// Roda uma vez por volume; o campo calibragemRegras fica gravado e a config
+// editada pela rota depois disso nao e sobrescrita.
+const CALIBRAGEM_REGRAS = '2026-12-06';
+
 export function carregarMonitorPrecos() {
   _cfg    = estruturarCfg(ler(ARQ_CFG, {}));
+  if (_cfg.calibragemRegras !== CALIBRAGEM_REGRAS) {
+    const _pad = _cfg.regras.padrao;
+    _pad.quedaMinPct = Math.min(Number(_pad.quedaMinPct), 10);
+    const _inf = _cfg.regras.porNicho?.infantil;
+    if (_inf && Number(_inf.quedaMinPct) > 10) _inf.quedaMinPct = 10;
+    _cfg.calibragemRegras = CALIBRAGEM_REGRAS;
+    try { gravar(ARQ_CFG, _cfg); }
+    catch (e) { console.warn('[PRECOS] Falha ao gravar a calibragem ' + CALIBRAGEM_REGRAS + ':', e.message); }
+    console.log('[PRECOS] Calibragem ' + CALIBRAGEM_REGRAS + ' aplicada — queda minima padrao '
+      + _pad.quedaMinPct + '%, infantil ' + (_inf?.quedaMinPct !== undefined ? _inf.quedaMinPct + '%' : 'herda o padrao') + '.');
+  }
   _hist   = {};
   // Shards do disco primeiro (do mais antigo para o mais novo), depois a
   // migracao do arquivo unico para quem ainda nao rodou esta versao.
@@ -911,6 +934,7 @@ function estruturarCfg(bruto) {
 
   out.ativo = b.ativo === true;
   out.modo  = ['off', 'sombra', 'on'].includes(b.modo) ? b.modo : CFG_PADRAO.modo;
+  if (typeof b.calibragemRegras === 'string') out.calibragemRegras = b.calibragemRegras;
 
   const v = b.varredura || {};
   out.varredura.intervaloMin = limitar(v.intervaloMin, 15, 720, CFG_PADRAO.varredura.intervaloMin);
@@ -1045,6 +1069,7 @@ function estruturarRegra(bruto, base, parcial = false) {
   };
   num('quedaMinPct', 0, 95);
   num('quedaMinReais', 0, 100000);
+  num('quedaMinReaisPct', 0, 95);
   num('toleranciaMinimoPct', 0, 30);
   num('maturidadeMinDias', 0, 365);
   num('precoMin', 0, 1000000);
@@ -1828,11 +1853,16 @@ export function avaliar(item, leitura, stats, nicho, curado = false) {
       quedaRs:  Math.round((refer - p) * 100) / 100,
       noPatamar: lim === null ? false : p <= lim,
       recorde:  ehRecordeEstrito(serie, p),
+      // Piso em reais proporcional (06/12/2026, aprovado pelo Davi): o menor
+      // entre quedaMinReais e quedaMinReaisPct% do preco de referencia.
+      pisoRs: Number(r.quedaMinReaisPct) > 0
+        ? Math.min(r.quedaMinReais, Math.round(refer * r.quedaMinReaisPct) / 100)
+        : r.quedaMinReais,
     };
   };
   const aprova = (m) => m
     && m.quedaPct >= r.quedaMinPct
-    && m.quedaRs  >= r.quedaMinReais
+    && m.quedaRs  >= m.pisoRs
     && (!r.exigirMinimo90d || m.noPatamar);
 
   const mBruto = medir(preco, ref, stats.min90, stats.serie90);
@@ -1866,7 +1896,7 @@ export function avaliar(item, leitura, stats, nicho, curado = false) {
   // preco de 90 dias (21/11/2026): o cupom de hoje e a oportunidade.
   const cupomSemPatamar = Number(_cfg.publicacao.cupomSemPatamarPct ?? 20);
   const aprovaE = (m) => aprova(m) || (!!m && !!cupomAtual && cupomSemPatamar > 0
-    && m.quedaPct >= Math.max(cupomSemPatamar, r.quedaMinPct) && m.quedaRs >= r.quedaMinReais);
+    && m.quedaPct >= Math.max(cupomSemPatamar, r.quedaMinPct) && m.quedaRs >= m.pisoRs);
   const okB = aprova(mBruto), okE = aprovaE(mEfet);
   let venc = null, via = null;
   if (okB && okE) { const b = mBruto.quedaPct >= mEfet.quedaPct; venc = b ? mBruto : mEfet; via = b ? 'preco' : 'cupom'; }
@@ -1891,14 +1921,14 @@ export function avaliar(item, leitura, stats, nicho, curado = false) {
     const usaE = mEfet && (!mBruto || mEfet.quedaPct > mBruto.quedaPct);
     const m = usaE ? mEfet : mBruto;
     if (!m) return { ...detalhe, passou: false, motivo: 'sem referencia' };
-    if (usaE && m.quedaPct >= r.quedaMinPct && m.quedaRs >= r.quedaMinReais)
+    if (usaE && m.quedaPct >= r.quedaMinPct && m.quedaRs >= m.pisoRs)
       return { ...detalhe, passou: false, motivo: 'com cupom: queda de ' + m.quedaPct + '%, mas nao esta no menor patamar de 90 dias'
         + (cupomSemPatamar > 0 ? ' (sem patamar so a partir de ' + cupomSemPatamar + '%)' : '') };
     if (m.quedaPct < r.quedaMinPct)
       return { ...detalhe, passou: false, motivo: 'queda de ' + m.quedaPct + '% < ' + r.quedaMinPct + '%'
         + (mEfet ? ' (com cupom: ' + mEfet.quedaPct + '%)' : '') };
-    if (m.quedaRs < r.quedaMinReais)
-      return { ...detalhe, passou: false, motivo: 'queda de R$ ' + m.quedaRs.toFixed(2) + ' < R$ ' + r.quedaMinReais };
+    if (m.quedaRs < m.pisoRs)
+      return { ...detalhe, passou: false, motivo: 'queda de R$ ' + m.quedaRs.toFixed(2) + ' < R$ ' + m.pisoRs.toFixed(2) };
     return { ...detalhe, passou: false, motivo: 'nao esta no menor patamar de 90 dias' };
   }
   const quedaPct = venc.quedaPct, quedaRs = venc.quedaRs, recorde = venc.recorde;
