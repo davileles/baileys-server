@@ -4663,6 +4663,38 @@ reformatarCupomsTSPPendentes();
 // POR QUE a mensagem foi descartada, em vez de um generico "falhou".
 let _ultimoMotivoClaude = null;
 
+// Parse tolerante: o modelo as vezes devolve um JSON valido seguido de texto
+// explicativo, e o JSON.parse puro falha ("Unexpected non-whitespace character
+// after JSON"). Se o parse direto falhar, extrai o primeiro valor {..} ou [..]
+// balanceado (respeitando strings) e parseia so ele. Se nao der, relanca o erro original.
+function parseJsonTolerante(raw) {
+  const txt = String(raw).replace(/```json|```/g,'').trim();
+  let erroOriginal;
+  try { return JSON.parse(txt); } catch(e) { erroOriginal = e; }
+  const iObj = txt.indexOf('{'), iArr = txt.indexOf('[');
+  const ini = iObj < 0 ? iArr : (iArr < 0 ? iObj : Math.min(iObj, iArr));
+  if (ini < 0) throw erroOriginal;
+  let prof = 0, emString = false, escape = false;
+  for (let i = ini; i < txt.length; i++) {
+    const ch = txt[i];
+    if (emString) {
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') emString = false;
+      continue;
+    }
+    if (ch === '"') emString = true;
+    else if (ch === '{' || ch === '[') prof++;
+    else if (ch === '}' || ch === ']') {
+      prof--;
+      if (prof === 0) {
+        try { return JSON.parse(txt.slice(ini, i + 1)); } catch(e2) { throw erroOriginal; }
+      }
+    }
+  }
+  throw erroOriginal;
+}
+
 async function chamarClaude(system, userContent, maxTokens, modelo) {
   _ultimoMotivoClaude = null;
   // 3 tentativas com backoff — antes uma falha momentânea da API/parse fazia
@@ -4701,7 +4733,7 @@ async function chamarClaude(system, userContent, maxTokens, modelo) {
         return null;
       }
       const raw = data.content?.[0]?.text || '{}';
-      try { return JSON.parse(raw.replace(/```json|```/g,'').trim()); }
+      try { return parseJsonTolerante(raw); }
       catch(e) {
         console.log('JSON parse falhou (tentativa '+(tentativa+1)+'/3):', e.message);
         _ultimoMotivoClaude = 'JSON invalido: ' + e.message;
