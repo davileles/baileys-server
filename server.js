@@ -9114,9 +9114,10 @@ const SEM_CARD_CUPOM_NAO_CITADO_PCT = (() => {
 // 05/12, 46 das 48 ofertas do ML enviadas nao tinham serie para o filtro julgar
 // e sairam so pelo desconto do post (algumas com 5% e 8%). Oferta do ML que ia
 // sair sozinha sem serie julgavel so sai com desconto >= N%. 0 desliga.
+// Calibrado de 25 para 18 no mesmo dia (06/12/2026, pedido do Davi).
 const ML_SEM_HISTORICO_DESC_MIN_PCT = (() => {
-  const n = Number(process.env.ML_SEM_HISTORICO_DESC_MIN_PCT ?? 25);
-  return Number.isFinite(n) && n >= 0 ? n : 25;
+  const n = Number(process.env.ML_SEM_HISTORICO_DESC_MIN_PCT ?? 18);
+  return Number.isFinite(n) && n >= 0 ? n : 18;
 })();
 
 // ── CUPOM CONFIRMADO NA PAGINA ENTRA NA BASE (03/12/2026, decisao do Davi) ───
@@ -9213,11 +9214,12 @@ async function avisarCupomDesconhecido(loja, codigos, p, jid, foiParaFila = fals
   } catch (e) { console.error('[CUPOM-SEM-BASE] Falha ao avisar operador:', e.message); }
 }
 
-// Cupom que o ANUNCIO declara e a base nao conhece. Diferente do caso acima
-// (cupom citado no post), aqui o desconto e real e confirmado pelo ML — falta
-// so o codigo, que so a base tem. Sem ele nao ha o que o membro digitar, entao
-// a oferta sai pelo preco cheio e o operador recebe o campaign_id para cadastrar
-// o cupom ja vinculado.
+// Cupom que o ANUNCIO declara e que nao foi aplicado. Diferente do caso acima
+// (cupom citado no post), aqui o desconto e real e confirmado pelo ML. Desde
+// 06/12/2026, campanha sem casamento na base sai como cupom sem codigo (resgate
+// na pagina, resolverCupomPaginaMl), mesmo com o mapa de campanhas vazio; este
+// aviso so sai quando a campanha TEM codigo na base mas ele nao serve para a
+// oferta (minimo/teto, vencido, inativo) — aviso.motivo traz o porque.
 const AVISOS_CUPOM_ANUNCIO = new Map();
 const AVISO_CUPOM_ANUNCIO_TTL_MS = 6 * 3600e3;
 
@@ -9231,9 +9233,10 @@ async function avisarCupomAnuncioSemBase(aviso, p, jid, foiParaFila = false) {
   const grupo = jid ? (NOMES_GRUPOS.get(jid) || jid.split('@')[0]) : '—';
   const preco = Number(p.preco);
   const brl = (v) => 'R$ ' + Number(v).toFixed(2).replace('.', ',');
-  const texto = '🏷️ *Cupom no anúncio que não está na base*\n\n'
+  const texto = '🏷️ *Cupom do anúncio não aplicado*\n\n'
     + '*Desconto* ' + aviso.percentual + (aviso.desconto ? ' (' + brl(aviso.desconto) + ')' : '') + '\n'
     + (aviso.idCampanhaLoja ? '*Campanha* ' + aviso.idCampanhaLoja + '\n' : '')
+    + (aviso.motivo ? '*Motivo* ' + aviso.motivo + '\n' : '')
     + '*Oferta* ' + (p.titulo || p.id || '—') + '\n'
     + (preco ? '*Preço sem cupom* ' + brl(preco) + '\n' : '')
     + (preco && aviso.desconto ? '*Sairia por* ' + brl(Math.max(0, preco - aviso.desconto)) + '\n' : '')
@@ -9241,20 +9244,20 @@ async function avisarCupomAnuncioSemBase(aviso, p, jid, foiParaFila = false) {
     + '*Grupo de origem* ' + grupo + '\n\n'
     + (foiParaFila
         ? (SEM_CARD_OFERTA
-            ? 'A oferta seguiu SEM o cupom (preço da loja, o filtro de preço decide): o anúncio confirma '
-              + 'o desconto, mas sem o código na base não há o que passar ao membro. Cadastre o cupom '
-              + 'com essa campanha para as próximas saírem com o desconto.'
-            : 'A oferta foi para a fila de aprovação: o anúncio confirma o desconto, mas sem o '
-              + 'código na base não há o que passar ao membro. Rode /ml/sync-cupons-conta '
-              + 'para importar os cupons da conta com código e campanha.')
-        : 'Outro cupom da base já cobriu esta oferta. Rode /ml/sync-cupons-conta '
-          + 'para importar os cupons da conta com código e campanha.');
+            ? 'A oferta seguiu SEM o cupom (preço da loja, o filtro de preço decide): o anúncio mostra '
+              + 'o desconto, mas o código que temos para essa campanha não serve para esta oferta. '
+              + 'Confira o cupom na aba Cupons (validade, mínimo e teto).'
+            : 'A oferta foi para a fila de aprovação: o anúncio mostra o desconto, mas o código que '
+              + 'temos para essa campanha não serve para esta oferta. Confira o cupom na aba Cupons '
+              + 'antes de aprovar.')
+        : 'Outro cupom da base já cobriu esta oferta. Confira o cupom dessa campanha na aba Cupons '
+          + '(validade, mínimo e teto).');
 
   try {
     await registrarAlerta({
       nivel: foiParaFila ? 'atencao' : 'info', origem: 'radar',
       chave: 'cupom-anuncio:' + (aviso.idCampanhaLoja || aviso.percentual),
-      titulo: 'Cupom no anúncio fora da base — ' + aviso.percentual,
+      titulo: 'Cupom do anúncio não aplicado — ' + aviso.percentual,
       corpo: texto, ofertaId: p?.id || null,
     });
     console.log('[CUPOM-ANUNCIO] ' + aviso.percentual + ' campanha ' + (aviso.idCampanhaLoja || '—'));
@@ -10759,7 +10762,7 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
     // ── MERCADO LIVRE SEM HISTORICO (06/12/2026, aprovado pelo Davi) ──
     // O ML nao tem fonte externa de historico (Keepa/Descontinho): oferta do ML
     // que ia sair sozinha, com o filtro ativo e sem serie julgavel, so sai com
-    // desconto >= ML_SEM_HISTORICO_DESC_MIN_PCT (25). Erro do filtro nunca
+    // desconto >= ML_SEM_HISTORICO_DESC_MIN_PCT (18). Erro do filtro nunca
     // derruba oferta; deal relampago fica de fora. 0 desliga.
     if (_elegivelAuto && !opcoes.edicao && ML_SEM_HISTORICO_DESC_MIN_PCT > 0
         && p.loja === 'Mercado Livre' && !p.ehDeal) {

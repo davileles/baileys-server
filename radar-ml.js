@@ -14,7 +14,7 @@
 //   ML_TAG                            etiqueta de afiliado (opcional para consulta)
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'fs';
 import { credencialTsp } from './config-tsp.js';
 import { tenantContexto } from './tenants.js';
 import {
@@ -3793,9 +3793,11 @@ export function resolverCupomPaginaMl(cupons, preco) {
   // promocao do item ou do vendedor, que aplica sozinha para quem abrir o
   // anuncio. Tratada como aberta.
   //
-  // A trava e o mapa estar populado: logo apos um redeploy ele esta vazio e
-  // 'desconhecida' nao significa nada, entao ali o comportamento volta a ser o
-  // conservador — avisa o operador e a oferta sai pelo preco cheio.
+  // Mapa vazio (decisao do Davi em 06/12/2026): caso MLB44906619 (furadeira
+  // Bosch, campanha 13792209, 30% com teto R$ 70) — 48 min depois de um deploy
+  // o mapa estava vazio, a oferta saiu pelo preco cheio e foi descartada. Agora,
+  // com o mapa vazio e sem casamento na base, a oferta sai com o desconto que o
+  // anuncio confirma, como cupom sem codigo (resgate na pagina).
   if (_campanhasMl.size > 0) {
     return {
       cupom: { codigo: null, semCodigo: true, segmentado: false, desconto,
@@ -3803,8 +3805,7 @@ export function resolverCupomPaginaMl(cupons, preco) {
       aviso: null,
     };
   }
-  return { cupom: null, aviso: avisoDeCupomMl(p, desconto,
-    'cupom no anúncio e mapa de campanhas ainda vazio (sync não rodou)', false) };
+  return cupomPaginaSemCodigo(p, desconto, 'mapa de campanhas vazio e nenhum codigo da base casa com o anuncio');
 
 }
 
@@ -4017,11 +4018,53 @@ function idsElegiveis(lista) {
 }
 
 // Campanhas do ML conhecidas, indexadas pelo id que a pagina do produto publica.
-// Alimentado pelo sync (que ja roda de hora em hora). A pagina do produto diz
-// QUE ha cupom; so a pagina de cupons diz se ele tem codigo e se e segmentado.
-// Enquanto o primeiro sync nao roda, o mapa fica vazio e o comportamento e o
-// conservador: nao aplica cupom sem codigo, avisa o operador.
+// Alimentado pela leitura de "Meus cupons" da extensao (a cada 2 h) e pelo
+// sync. A pagina do produto diz QUE ha cupom; so a pagina de cupons diz se ele
+// tem codigo e se e segmentado.
+// Desde 06/12/2026 o mapa e persistido em sessao/ml_campanhas.json (so volume,
+// fora do sync) a cada leitura e restaurado no boot (validade 7 dias), entao um
+// deploy nao o zera mais. Com o mapa vazio mesmo assim, resolverCupomPaginaMl
+// trata a campanha sem casamento na base como cupom sem codigo.
 const _campanhasMl = new Map();
+const CAMPANHAS_ML_PATH = SESSAO_DIR + '/ml_campanhas.json';
+const CAMPANHAS_ML_VALIDADE_MS = 7 * 24 * 3600e3;
+
+function salvarCampanhasMl() {
+  if (_campanhasMl.size === 0) return;
+  try {
+    const tmp = CAMPANHAS_ML_PATH + '.tmp';
+    writeFileSync(tmp, JSON.stringify({ salvoEm: new Date().toISOString(),
+                                        campanhas: [..._campanhasMl.values()] }));
+    renameSync(tmp, CAMPANHAS_ML_PATH);
+  } catch (e) {
+    console.warn('[CUPONS-ML] Falha ao gravar o mapa de campanhas: ' + e.message);
+  }
+}
+
+// Restaura o mapa no boot. Erro aqui nunca derruba o servidor.
+(function carregarCampanhasMl() {
+  try {
+    if (!existsSync(CAMPANHAS_ML_PATH)) return;
+    const dados = JSON.parse(readFileSync(CAMPANHAS_ML_PATH, 'utf-8'));
+    const salvoEm = dados?.salvoEm || null;
+    const ts = salvoEm ? Date.parse(salvoEm) : NaN;
+    if (!Number.isFinite(ts) || Date.now() - ts > CAMPANHAS_ML_VALIDADE_MS) {
+      console.log('[CUPONS-ML] Mapa de campanhas do disco ignorado: gravado em ' +
+                  (salvoEm || '?') + ', mais de 7 dias');
+      return;
+    }
+    let n = 0;
+    for (const c of (Array.isArray(dados.campanhas) ? dados.campanhas : [])) {
+      if (!c?.idCampanhaLoja) continue;
+      _campanhasMl.set(String(c.idCampanhaLoja), c);
+      n++;
+    }
+    console.log('[CUPONS-ML] Mapa de campanhas restaurado do disco: ' + n +
+                ' campanha(s) (gravado em ' + salvoEm + ')');
+  } catch (e) {
+    console.warn('[CUPONS-ML] Falha ao restaurar o mapa de campanhas: ' + e.message);
+  }
+})();
 
 export function campanhaMlConhecida(id) {
   return id ? (_campanhasMl.get(String(id)) || null) : null;
@@ -4049,6 +4092,7 @@ export function alimentarCampanhasMlDeHtml(html, { ehAtivos = false } = {}) {
       ativoNoMl: c.ativoNoMl,
     });
   }
+  if (lidos.some(c => c?.idCampanhaLoja)) salvarCampanhasMl();
   return lidos;
 }
 /** Lista o mapa de campanhas, para conferir de fora o que o sync aprendeu. */
@@ -4287,5 +4331,6 @@ export async function sincronizarCuponsContaMl() {
   console.log('[CUPONS-ML] ' + gravados.length + ' gravados, ' + semCodigo.length +
               ' sem codigo, ' + inativos.length + ' inativos, ' +
               _campanhasMl.size + ' campanhas no mapa');
+  salvarCampanhasMl();
   return { gravados, semCodigo, inativos, fontes, campanhas: estadoCampanhasMl() };
 }
