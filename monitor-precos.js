@@ -2304,9 +2304,21 @@ function classificarFiltro(av, stats, nicho) {
   return { julgavel: true, nivel: 'semQuedaReal', motivo: av.motivo || ('queda de ' + melhor + '%'), quedaPct: melhor };
 }
 
+// Mercado Livre sem historico: teto do desconto de etiqueta (07/12/2026,
+// decisao do Davi). Oferta do ML sem serie julgavel com "De" x "Por" de 60%
+// ou mais e vetada como falso desconto: sem historico nao ha como provar o
+// "De" (Smart TV "De R$ 8.000 por R$ 2.399", riscado do proprio vendedor,
+// saiu nos 30 gerais). Com historico nada muda. 0 desliga.
+const ML_SEM_HISTORICO_DESC_MAX_PCT = (() => {
+  const n = Number(process.env.ML_SEM_HISTORICO_DESC_MAX_PCT ?? 60);
+  return Number.isFinite(n) && n >= 0 ? n : 60;
+})();
+
 /**
  * Consulta ANTES de um disparo automatico. Nao grava nada.
  * Retorna { modo, vetar, julgavel, nivel, veto, bloqueia, motivo, diasSerie, mediana30 }.
+ * Mercado Livre sem serie julgavel e "De" x "Por" >= ML_SEM_HISTORICO_DESC_MAX_PCT
+ * (modo ativo) volta vetado com deSemComprovacao:true e descontoEtiquetaPct.
  */
 export function filtroDisparo(args = {}) {
   const r = filtroDisparoBase(args);
@@ -2342,6 +2354,24 @@ export function filtroDisparo(args = {}) {
         filtro: r.nivel || (r.julgavel ? 'queda real' : null) });
     }
   } catch (e) { /* linhas nunca derrubam o filtro */ }
+  // Mercado Livre sem historico com "De" de 60%+ (07/12/2026): desconto de
+  // ETIQUETA (preco x precoDe), nao o preco com cupom. Erro do filtro nunca
+  // derruba a oferta; este bloco tambem nao.
+  try {
+    const cfgF = _cfg.filtroDisparo || CFG_PADRAO.filtroDisparo;
+    const preco = Number(args.preco);
+    const de = Number(args.precoDe);
+    if (ML_SEM_HISTORICO_DESC_MAX_PCT > 0 && cfgF.modo === 'ativo' && args.loja === 'Mercado Livre'
+        && !r.julgavel && !r.veto && !r.quedaAnormal && !String(r.motivo || '').startsWith('erro')
+        && preco > 0 && args.precoDe != null && Number.isFinite(de) && de > preco) {
+      const pct = Math.round((1 - preco / de) * 100);
+      if (pct >= ML_SEM_HISTORICO_DESC_MAX_PCT) {
+        Object.assign(r, { julgavel: true, nivel: 'falsoDesconto', veto: true, bloqueia: true, soNicho: false,
+          deSemComprovacao: true, descontoEtiquetaPct: pct,
+          motivo: 'Mercado Livre sem historico de preco e "De" de ' + pct + '% (teto ' + ML_SEM_HISTORICO_DESC_MAX_PCT + '%): preco riscado sem comprovacao' });
+      }
+    }
+  } catch (e) { /* teto do "De" nunca derruba o filtro */ }
   return r;
 }
 

@@ -389,10 +389,20 @@ function extrairLdProduto(html) {
 // ler a trilha nao custa nem uma requisicao a mais.
 const LIXO_TRILHA_ML = /^(voltar|inicio|in\u00edcio|home|mercado livre|todas as categorias|categorias)$/i;
 
+// Passada unica (07/12/2026): "&amp;quot;" vira "&quot;", nunca '"'. Tambem
+// trata &apos;, &#x27; e numericas genericas (&#NNN;, &#xHH;); entidade
+// desconhecida ou code point invalido fica como esta. Titulo do card do
+// perfil social chegava com "50&quot;" e saia assim nos grupos.
+const ENTIDADES_NOMEADAS_ML = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
 function decodificarEntidades(s) {
-  return String(s)
-    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ');
+  return String(s).replace(/&(?:#[xX]([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([a-zA-Z]+));/g, (m, hex, dec, nome) => {
+    if (nome) {
+      return Object.prototype.hasOwnProperty.call(ENTIDADES_NOMEADAS_ML, nome) ? ENTIDADES_NOMEADAS_ML[nome] : m;
+    }
+    const cp = hex ? parseInt(hex, 16) : parseInt(dec, 10);
+    if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return m;
+    try { return String.fromCodePoint(cp); } catch (e) { return m; }
+  });
 }
 
 function limparTrilhaMl(nomes) {
@@ -1421,7 +1431,7 @@ async function dadosDoCardSocial(card) {
   }
   return {
     trilhaFonte,
-    titulo: card.titulo || null,
+    titulo: card.titulo ? decodificarEntidades(card.titulo) : null,
     preco: card.preco,
     precoDe: card.precoDe || null,
     imagem: card.imagem || null,
@@ -2440,7 +2450,7 @@ export async function processarTextoMl(texto, opcoes = {}) {
       if (!dados || !Number.isFinite(dados.preco)) continue;
       so.push({ produto: {
         asin: idProdutoMl(url), id: idProdutoMl(url),
-        titulo: dados.titulo || '', loja: 'Mercado Livre',
+        titulo: dados.titulo ? decodificarEntidades(dados.titulo) : '', loja: 'Mercado Livre',
         preco: dados.preco, precoDe: dados.precoDe ?? null,
         disponivel: dados.disponivel, link: url, trilha: dados.trilha || null,
       }, leitura: true });
@@ -2522,7 +2532,7 @@ export async function processarTextoMl(texto, opcoes = {}) {
       // com refs do tipo 'httpsmelila1oand8j', que o coletor de comissoes nao
       // casa com nada. Sem id de produto e melhor null do que um id falso.
       asin: idProdutoMl(url), id: idProdutoMl(url),
-      titulo: dados.titulo || '',
+      titulo: dados.titulo ? decodificarEntidades(dados.titulo) : '',
       marca: dados.marca || '',
       imagemUrl: dados.imagem || await imagemPeloNossoLinkMl(r.link),
       link: r.link,                 // meli.la curto, com atribuicao
