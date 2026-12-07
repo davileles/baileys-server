@@ -1472,8 +1472,10 @@ export async function buscarDadosProdutoMl(url, opcoes = {}) {
         viaApi.fontePagina = 'extensao';
         if (!viaApi.precoDe && viaApi.preco) {
           const ld = extrairLdProduto(pag.html);
+          const pgApi = precosPaginaMl(pag.html);
           const resolvido = resolverPrecoDe({
             preco: viaApi.preco, descontoDeclarado: descontoDeclaradoNoHtml(pag.html),
+            precosConferencia: pgApi ? [pgApi.preco, pgApi.precoPix].filter(Boolean) : undefined,
             rotulo: idDeUrl(alvoUrl) || 'ML',
             candidatos: [
               { fonte: FONTE_LDJSON, valor: precoDeDoLd(ld) },
@@ -1591,7 +1593,7 @@ async function interpretarPaginaProdutoMl(pag, alvoUrl, url, opcoes = {}) {
     ? (Array.isArray(ld.offers) ? ld.offers[0] : ld.offers)
     : null;
 
-  const preco = Number(oferta?.price ?? oferta?.lowPrice) || null;
+  let preco = Number(oferta?.price ?? oferta?.lowPrice) || null;
 
   // Pagina abriu mas o JSON-LD nao trouxe preco (layout novo, anuncio pausado,
   // sem oferta): a API oficial responde o que a pagina calou, inclusive o
@@ -1599,6 +1601,15 @@ async function interpretarPaginaProdutoMl(pag, alvoUrl, url, opcoes = {}) {
   if (!preco) {
     const viaApi = await dadosViaApiMl(alvoUrl, url, opcoes);
     if (viaApi) return { ...viaApi, urlFinal: alvoUrl };
+  }
+
+  // Estado da pagina (07/12/2026, precosPaginaMl): preco quando o JSON-LD e
+  // ProductGroup sem oferta, precos alternativos para a conferencia do "De" e o
+  // riscado do proprio anuncio.
+  const pg = precosPaginaMl(html);
+  if (!preco && pg?.precoDestaque) {
+    preco = pg.precoDestaque;
+    console.log('[ML] ' + (idDeUrl(alvoUrl) || alvoUrl) + ' — preco lido do estado da pagina (JSON-LD sem oferta): R$ ' + preco + ' [' + pg.fonte + ']');
   }
 
   const titulo = ld?.name || metaConteudo(html, 'og:title') || null;
@@ -1614,16 +1625,28 @@ async function interpretarPaginaProdutoMl(pag, alvoUrl, url, opcoes = {}) {
   // saia sem "De:" com o valor cheio a vista na pagina.
   const idProduto = idDeUrl(alvoUrl);
   const descontoDeclarado = descontoDeclaradoNoHtml(html);
+  // Com o componente principal de preco achado, ele decide se ha riscado: as
+  // leituras genericas (precoDeDoEstado/precoDeDoDom) ficam de fora porque
+  // pescam o "De" do bloco de recomendados quando o anuncio nao tem riscado.
+  const candidatosDe = pg?.temComponente
+    ? [
+        { fonte: FONTE_API,    valor: await precoDeApiMl(idProduto) },
+        { fonte: FONTE_LDJSON, valor: precoDeDoLd(ld) },
+        { fonte: FONTE_ESTADO, valor: pg.precoDe },
+      ]
+    : [
+        { fonte: FONTE_API,    valor: await precoDeApiMl(idProduto) },
+        { fonte: FONTE_LDJSON, valor: precoDeDoLd(ld) },
+        { fonte: FONTE_ESTADO, valor: pg?.precoDe },
+        { fonte: FONTE_ESTADO, valor: precoDeDoEstado(html) },
+        { fonte: FONTE_DOM,    valor: precoDeDoDom(html) },
+      ];
   const resolvido = resolverPrecoDe({
     preco,
     descontoDeclarado,
+    precosConferencia: pg ? [pg.preco, pg.precoPix].filter(Boolean) : undefined,
     rotulo: idProduto || 'ML',
-    candidatos: [
-      { fonte: FONTE_API,    valor: await precoDeApiMl(idProduto) },
-      { fonte: FONTE_LDJSON, valor: precoDeDoLd(ld) },
-      { fonte: FONTE_ESTADO, valor: precoDeDoEstado(html) },
-      { fonte: FONTE_DOM,    valor: precoDeDoDom(html) },
-    ],
+    candidatos: candidatosDe,
   });
   const precoDe = resolvido.precoDe;
 
@@ -1636,6 +1659,10 @@ async function interpretarPaginaProdutoMl(pag, alvoUrl, url, opcoes = {}) {
     precoDeFonte: resolvido.fonte,
     precoDeDescartes: resolvido.descartes,
     descontoDeclarado,
+    // Informativos (07/12/2026): Pix x outros meios lidos do estado da pagina.
+    precoPix: pg?.precoPix || null,
+    pixPct: pg?.pixPct || null,
+    precoOutrosMeios: pg?.preco || null,
     marca: ld?.brand?.name || '',
     nota: Number(ld?.aggregateRating?.ratingValue) || null,
     avaliacoes: Number(ld?.aggregateRating?.reviewCount) || null,
@@ -3847,6 +3874,65 @@ export function extrairPixMl(html) {
     return { pct, precoCartao, precoPix: Math.round(precoCartao * (1 - pct / 100) * 100) / 100 };
   }
   return null;
+}
+
+// ── PRECOS DA PROPRIA PAGINA (07/12/2026) ─────────────────────────────────
+// Em produto com variacoes o ML passou a publicar JSON-LD "ProductGroup" sem
+// "offers" no topo (as ofertas ficam em hasVariant[].offers): o preco vinha
+// null e a oferta caia como "sem preco na pagina", com o preco na tela. E
+// quando o JSON-LD traz preco, ele e o do Pix (o numero em destaque), enquanto
+// o "42% OFF" declarado e sobre o preco em outros meios — a conferencia do
+// "De" divergia e o riscado legitimo era rejeitado. Por fim, sem riscado no
+// anuncio, as leituras genericas pescavam o "De" do bloco de recomendados.
+// Aqui se le o estado da pagina na ordem: bloco "benefits" (cartao, Pix e
+// original do proprio anuncio), componente principal de preco (o que a tela
+// mostra; ele e a autoridade sobre haver ou nao riscado) e meta itemprop.
+// Devolve null se nada for achado. Nunca lanca.
+const RE_COMPONENTE_PRECO_ML = /"id":"price","type":"price","state":"[A-Z_]+","price":\{"type":"price","value":([\d.]+)(?:,"original_value":([\d.]+))?/;
+const RE_META_PRECO_ML = /<meta[^>]*itemprop=["']price["'][^>]*content=["']([\d.]+)["']/i;
+export function precosPaginaMl(html) {
+  try {
+    const txt = String(html || '');
+    if (!txt) return null;
+    let cartao = null, final = null, original = null, temPix = false;
+    let b = 0;
+    while ((b = txt.indexOf(MARCA_BENEFICIOS_ML, b)) !== -1) {
+      const bruto = fatiarJsonBalanceado(txt, b + MARCA_BENEFICIOS_ML.length - 1);
+      b += MARCA_BENEFICIOS_ML.length;
+      if (!bruto) continue;
+      let ben;
+      try { ben = JSON.parse(bruto); } catch (e) { continue; }
+      const v = numeroJson(ben?.discounted_product_price?.value);
+      if (!v) continue;
+      cartao = v;
+      final = numeroJson(ben?.final_price?.value);
+      original = numeroJson(ben?.original_price?.value);
+      temPix = (Array.isArray(ben?.coupons) ? ben.coupons : [])
+        .some(x => String(x?.source || '').toLowerCase() === 'pix');
+      break;
+    }
+    let valorComp = null, originalComp = null, temComponente = false;
+    const mc = txt.match(RE_COMPONENTE_PRECO_ML);
+    if (mc) {
+      temComponente = true;
+      valorComp = numeroJson(mc[1]);
+      originalComp = numeroJson(mc[2]);
+    }
+    let meta = null;
+    const mm = txt.match(RE_META_PRECO_ML);
+    if (mm) meta = numeroJson(mm[1]);
+
+    const preco = cartao ?? valorComp ?? meta;
+    if (!preco) return null;
+    const fonte = cartao ? 'benefits' : (valorComp ? 'componente' : 'meta');
+    const precoPix = (cartao && temPix && final > 0 && final < cartao) ? final : null;
+    const pixPct = precoPix ? Math.round((1 - precoPix / preco) * 10000) / 100 : null;
+    let precoDe = original ?? originalComp ?? null;
+    if (!(precoDe > preco)) precoDe = null;
+    return { preco, precoPix, pixPct, precoDestaque: precoPix ?? preco, precoDe, temComponente, fonte };
+  } catch (e) {
+    return null;
+  }
 }
 
 export async function cupomDaPaginaParaCatalogoMl(url, precoRef = null, { motivo = 'catalogo', aceitarSemCodigo = false } = {}) {

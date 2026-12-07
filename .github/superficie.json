@@ -391,6 +391,7 @@
         "export function idDeUrl",
         "export function inspecionarTokenAff",
         "export function normalizarMl",
+        "export function precosPaginaMl(",
         "export function saudeAff",
         "export function tagMl",
         "export function tokenAffOk",

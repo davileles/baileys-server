@@ -85,6 +85,13 @@ export function numeroPartes(inteiro, centavos) {
 
 /**
  * Aplica as travas a uma candidata.
+ * opcoes.precosConferencia (07/12/2026): precos alternativos da mesma pagina
+ * (ex.: preco em outros meios/cartao quando `preco` e o do Pix). O percentual
+ * declarado ("42% OFF") pode se referir a qualquer um deles; se o calculo com
+ * `preco` divergir mas algum alternativo fechar com o declarado, o "De" vale.
+ * @param {*} candidato
+ * @param {number} preco
+ * @param {{descontoDeclarado?:number, precosConferencia?:number[], limites?:object}} [opcoes]
  * @returns {{ok:boolean, precoDe:number|null, desconto:number, motivo:string|null}}
  */
 export function validarPrecoDe(candidato, preco, opcoes = {}) {
@@ -110,6 +117,15 @@ export function validarPrecoDe(candidato, preco, opcoes = {}) {
   // errado (recomendados, parcelamento, outro anuncio).
   const declarado = Number(opcoes.descontoDeclarado);
   if (isFinite(declarado) && declarado > 0 && Math.abs(desconto - declarado) > lim.toleranciaPp) {
+    // Antes de rejeitar: o declarado pode ser o desconto sobre outro preco da
+    // mesma pagina (cartao x Pix). So vale alternativo valido e menor que o "De".
+    const alternativos = Array.isArray(opcoes.precosConferencia) ? opcoes.precosConferencia : [];
+    const fecha = alternativos.some(v => {
+      const a = Number(v);
+      if (!isFinite(a) || a <= 0 || a >= de) return false;
+      return Math.abs(Math.round((1 - a / de) * 100) - declarado) <= lim.toleranciaPp;
+    });
+    if (fecha) return { ok: true, precoDe: de, desconto, motivo: null };
     return { ok: false, precoDe: null, desconto,
              motivo: 'desconto calculado (' + desconto + '%) diverge do declarado na pagina (' + declarado + '%)' };
   }
@@ -119,7 +135,7 @@ export function validarPrecoDe(candidato, preco, opcoes = {}) {
 
 /**
  * Percorre as candidatas na ordem recebida e devolve a primeira aprovada.
- * @param {{preco:number, candidatos:Array<{fonte:string, valor:*}>, descontoDeclarado?:number, rotulo?:string}} ctx
+ * @param {{preco:number, candidatos:Array<{fonte:string, valor:*}>, descontoDeclarado?:number, precosConferencia?:number[], rotulo?:string}} ctx
  * @returns {{precoDe:number|null, fonte:string|null, desconto:number, verificado:boolean, descartes:Array}}
  */
 // ── LOG AGREGADO DE DESCARTE ────────────────────────────────────────────────
@@ -149,7 +165,7 @@ export function resolverPrecoDe(ctx = {}) {
   const rotulo = ctx.rotulo ? '[' + ctx.rotulo + '] ' : '';
 
   for (const c of lista) {
-    const r = validarPrecoDe(c.valor, preco, { descontoDeclarado: ctx.descontoDeclarado, limites: ctx.limites });
+    const r = validarPrecoDe(c.valor, preco, { descontoDeclarado: ctx.descontoDeclarado, precosConferencia: ctx.precosConferencia, limites: ctx.limites });
     if (r.ok) {
       if (descartes.length) {
         console.log('[PRECO-DE] ' + rotulo + 'aprovado pela fonte "' + c.fonte + '" apos ' +
