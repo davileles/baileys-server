@@ -9176,6 +9176,8 @@ function cadastrarCupomConfirmadoNaPagina(p, r) {
   return registrarCupomBase({
     loja: 'Amazon', codigo, tipo, valor,
     minimo: Number(c.minimo) > 0 ? Number(c.minimo) : null,
+    // Teto do desconto lido do selo (07/12/2026), so em cupom percentual.
+    limite: tipo === 'pct' && Number(c.teto) > 0 ? Number(c.teto) : null,
     observacao: 'Cadastrado sozinho em ' + hoje + ': citado no post e confirmado na pagina do produto '
       + (p.asin || '') + (c.soApp ? ' (so no app)' : ''),
   });

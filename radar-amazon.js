@@ -2685,11 +2685,16 @@ export function extrairCuponsPaginaAmazon(html) {
     const pct = (texto.match(/(\d{1,2})\s*%/) || [])[1];
     const valorM = texto.match(/(?:cupom|economize|desconto de)\s*(?:de\s*)?R\$\s*([\d.]+(?:,\d{2})?)/i) || texto.match(/^R\$\s*([\d.]+(?:,\d{2})?)/);
     const minimoM = texto.match(/(?:acima de|a partir de|m[ií]nimo de|compras? de)\s*R\$\s*([\d.]+(?:,\d{2})?)/i);
+    // Teto do DESCONTO ("15% limitado a R$ 40"), so em cupom percentual. "Em
+    // produtos ate R$ X" / "compras ate R$ X" e teto do produto, nao entra aqui.
+    const tetoM = texto.match(/(?:limitad[oa]\s+a|limite\s+de|desconto\s+m[aá]ximo\s+de|m[aá]ximo\s+de)\s*R\$\s*([\d.]+(?:,\d{2})?)/i)
+      || texto.match(/at[eé]\s*R\$\s*([\d.]+(?:,\d{2})?)\s*(?:de\s+desconto|off)\b/i);
     const c = {
       codigo,
       tipo: pct ? 'pct' : (valorM ? 'valor' : null),
       valor: pct ? Number(pct) : (valorM ? numBrl(valorM[1]) : null),
       minimo: minimoM ? numBrl(minimoM[1]) : null,
+      teto: pct && tetoM && numBrl(tetoM[1]) > 0 ? numBrl(tetoM[1]) : null,
       soApp: /s[oó]\s+no\s+app/i.test(texto),
       primeiraCompra: /primeira compra/i.test(texto),
       prime: /exclusivo\s+prime/i.test(texto),
@@ -2716,14 +2721,53 @@ const MEIOS_PAGAMENTO = [
   [/PICPAY/i, 'PicPay'], [/ITA[UÚ]/i, 'cartão Itaú'], [/BRADESCO/i, 'cartão Bradesco'], [/SANTANDER/i, 'cartão Santander'],
   [/\bINTER\b/i, 'Banco Inter'], [/\bC6\b/i, 'C6 Bank'], [/\bELO\b/i, 'cartão Elo'], [/\bVISA\b/i, 'cartão Visa'],
   [/MASTER\s*CARD/i, 'Mastercard'], [/AMEX|AMERICAN EXPRESS/i, 'American Express'],
+  // Ampliada em 07/12/2026: o PORTO15OFF (so com cartao Porto Bank) entrou
+  // sozinho em 319 ofertas da Amazon porque Porto nao estava na lista.
+  [/\bPORTO(?:\s+BANK|\s+SEGURO)?\b/i, 'cartão Porto Bank'],
+  [/BANCO\s+DO\s+BRASIL|\bBB\b|OUROCARD/i, 'cartão Banco do Brasil'],
+  [/\bCAIXA(?:\s+ECON[OÔ]MICA)?\b(?!\s+(?:de|d[oa]s?)\b)/i, 'cartão Caixa'],
+  [/SICREDI/i, 'cartão Sicredi'], [/SICOOB/i, 'cartão Sicoob'], [/\bBTG\b/i, 'cartão BTG'],
+  [/\bXP\b/i, 'cartão XP'], [/PAG\s*BANK|PAG\s*SEGURO/i, 'PagBank'], [/\bSAFRA\b/i, 'cartão Safra'],
+  [/\bBRB\b/i, 'cartão BRB'], [/BANRISUL/i, 'cartão Banrisul'], [/\bNEON\b/i, 'Neon'],
+  [/DIGIO/i, 'Digio'], [/HIPERCARD/i, 'Hipercard'], [/CREDICARD/i, 'Credicard'],
 ];
+// Nome do meio de pagamento colado no CODIGO (ELO20OFF, PORTO15OFF). Nomes
+// longos/distintivos casam por substring no codigo sem separadores; nomes
+// curtos/ambiguos so como trecho alfabetico inteiro (ELO casa ELO20OFF, mas
+// nao ELETRO10 nem MODELO15; VISA nao casa VISAO20; INTER nao casa INTERNET10).
+const MEIOS_CODIGO_SUBSTRING = [
+  ['NUPAY', 'NuPay'], ['NUBANK', 'Nubank'], ['MERCADOPAGO', 'Mercado Pago'], ['PICPAY', 'PicPay'],
+  ['ITAU', 'cartão Itaú'], ['BRADESCO', 'cartão Bradesco'], ['SANTANDER', 'cartão Santander'],
+  ['MASTERCARD', 'Mastercard'], ['AMEX', 'American Express'], ['PORTO', 'cartão Porto Bank'],
+  ['SICREDI', 'cartão Sicredi'], ['SICOOB', 'cartão Sicoob'], ['PAGBANK', 'PagBank'], ['PAGSEGURO', 'PagBank'],
+  ['OUROCARD', 'cartão Banco do Brasil'], ['HIPERCARD', 'Hipercard'], ['CREDICARD', 'Credicard'],
+  ['BANRISUL', 'cartão Banrisul'], ['SAFRA', 'cartão Safra'], ['DIGIO', 'Digio'], ['PIX', 'Pix'],
+];
+const MEIOS_CODIGO_TRECHO = {
+  ELO: 'cartão Elo', VISA: 'cartão Visa', INTER: 'Banco Inter', BB: 'cartão Banco do Brasil',
+  XP: 'cartão XP', BTG: 'cartão BTG', CAIXA: 'cartão Caixa', BRB: 'cartão BRB', NEON: 'Neon',
+  MASTER: 'Mastercard',
+};
+function meioDePagamentoNoCodigo(codigo) {
+  const up = String(codigo || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+  if (!up) return null;
+  const junto = up.replace(/[^A-Z0-9]/g, '');
+  for (const [nomeCod, nome] of MEIOS_CODIGO_SUBSTRING) if (junto.includes(nomeCod)) return nome;
+  for (const trecho of up.split(/[^A-Z]+/)) if (trecho && MEIOS_CODIGO_TRECHO[trecho]) return MEIOS_CODIGO_TRECHO[trecho];
+  if (/(^|[^A-Z0-9])C6(?![0-9])/.test(up)) return 'C6 Bank';
+  return null;
+}
 export function meioDePagamentoDoCupom(codigo, texto) {
-  const cod = String(codigo || '');
   const t = String(texto || '');
-  const porPagamento = /pagando com|pagamento (?:com|via|no|pelo)|pague com|forma de pagamento|no cart[aã]o|cart[aã]o de cr[eé]dito/i.test(t);
-  for (const [re, nome] of MEIOS_PAGAMENTO) {
-    if (re.test(cod)) return nome;
-    if (porPagamento && re.test(t)) return nome;
+  const peloCodigo = meioDePagamentoNoCodigo(codigo);
+  if (peloCodigo) return peloCodigo;
+  // Selo que fala em cartao/banco conta como meio de pagamento, mesmo sem nome
+  // conhecido. Cartao-presente, vale-presente e cartao de memoria nao contam.
+  const tSemPresente = t.replace(/cart(?:[aã]o|[oõ]es)[\s-]+(?:presentes?|de\s+mem[oó]ria)|vales?[\s-]+presentes?/gi, ' ');
+  const porPagamento = /pagando com|pagamento (?:com|via|no|pelo)|pague com|forma de pagamento|no cart[aã]o|cart[aã]o de cr[eé]dito/i.test(t)
+    || /cart[aã]o|cart[oõ]es|\bbank\b|\bbanco\b/i.test(tSemPresente);
+  if (porPagamento) {
+    for (const [re, nome] of MEIOS_PAGAMENTO) if (re.test(t)) return nome;
   }
   return porPagamento ? 'forma de pagamento indicada na página' : null;
 }
@@ -2767,7 +2811,7 @@ export async function lerCuponsPaginaAmazon(asin, { forcar = false } = {}) {
   _cuponsPaginaCache.set(asin, { em: r.ok ? Date.now() : Date.now() - CUPONS_PAGINA_TTL_MS + 3 * 60000, r });
   if (_cuponsPaginaCache.size > 500) _cuponsPaginaCache.delete(_cuponsPaginaCache.keys().next().value);
   if (r.ok) console.log('[CUPOM-AMZ] ' + asin + ' (' + r.fonte + '): '
-    + (r.cupons.length ? r.cupons.map(x => (x.codigo || '?') + ' ' + (x.valor ?? '?') + (x.tipo === 'pct' ? '%' : '') + (x.soApp ? ' app' : '') + (x.primeiraCompra ? ' 1a' : '') + (x.prime ? ' prime' : '')).join(', ') : 'sem cupom'));
+    + (r.cupons.length ? r.cupons.map(x => (x.codigo || '?') + ' ' + (x.valor ?? '?') + (x.tipo === 'pct' ? '%' : '') + (x.soApp ? ' app' : '') + (x.primeiraCompra ? ' 1a' : '') + (x.prime ? ' prime' : '') + (x.pagamento ? ' pag' : '') + (x.teto ? ' teto ' + x.teto : '')).join(', ') : 'sem cupom'));
   return r;
 }
 
@@ -2840,7 +2884,20 @@ export async function cupomDaPaginaAmazon(p, texto) {
     // pedido que a pagina nao mostrou.
     .filter(c => c.tipo === 'pct' || Number(c.valor) < p.preco)
     .filter(valePelaBase);
-  const descontoDe = c => c.tipo === 'pct' ? Math.round(p.preco * c.valor) / 100 : Math.min(c.valor, p.preco);
+  // Teto do desconto (07/12/2026): o do selo; sem ele, o 'limite' do cadastro
+  // na base. O PORTO15OFF (teto R$ 40) chegou a dar R$ 164,87 num frigobar.
+  const tetoDe = c => {
+    if (c.tipo !== 'pct') return 0;
+    if (Number(c.teto) > 0) return Number(c.teto);
+    const reg = c.codigo ? cupomPorCodigo('Amazon', c.codigo) : null;
+    return reg && Number(reg.limite) > 0 ? Number(reg.limite) : 0;
+  };
+  const descontoDe = c => {
+    if (c.tipo !== 'pct') return Math.min(c.valor, p.preco);
+    const d = Math.round(p.preco * c.valor) / 100;
+    const teto = tetoDe(c);
+    return teto > 0 ? Math.min(d, teto) : d;
+  };
   let escolhido = null;
   if (citados.length) {
     escolhido = uteis.find(c => citados.includes(String(c.codigo).toUpperCase())) || null;
@@ -2873,6 +2930,7 @@ export async function cupomDaPaginaAmazon(p, texto) {
   }
   if (!escolhido) return null;
   const desconto = descontoDe(escolhido);
+  const teto = tetoDe(escolhido);
   if (!(desconto > 0) || desconto >= p.preco) return null;
   const importante = escolhido.prime
     ? 'Cupom exclusivo para membros Prime — insira o código na finalização da compra'
@@ -2891,6 +2949,7 @@ export async function cupomDaPaginaAmazon(p, texto) {
              ...(Number(escolhido.minimo) > 0 ? { minimo: Number(escolhido.minimo) } : {}),
              ...(escolhido.pagamento ? { pagamento: escolhido.pagamento } : {}),
              ...(escolhido.primeiraCompra ? { primeiraCompra: true } : {}),
+             ...(teto > 0 ? { teto } : {}),
              tipo: escolhido.tipo, valor: escolhido.valor },
     importante, fonte: lido.fonte,
   };
