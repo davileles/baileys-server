@@ -416,6 +416,26 @@ export function nichoDaFonte(fonte) {
   return null;
 }
 
+/**
+ * Categorias de nicho desta fonte quando ela alimenta SO trilhas de nicho (uma
+ * ou varias) e nenhuma trilha geral; senao lista vazia. E o nichoDaFonte sem a
+ * exigencia de nicho unico (07/12/2026): o grupo "OFERTAS INSANAS DA BLACK" e
+ * fonte de Bebidas e de Ferramentas, e produto fora dos dois ficava sem destino
+ * e virava card (#63931), porque a regra "fora do nicho" so via fonte de um
+ * nicho so.
+ */
+export function nichosSoDaFonte(fonte) {
+  const f = String(fonte || '').trim();
+  if (!f) return [];
+  const cats = new Set();
+  for (const t of trilhas()) {
+    if (!t.fontes.includes(f)) continue;
+    if (!t.categoria) return [];      // tambem alimenta trilha geral
+    cats.add(t.categoria);
+  }
+  return [...cats];
+}
+
 export function destinosDaOferta({ fonte, categoria, categoriaConfiavel, nichoBarrado } = {}) {
   const cat = String(categoria || '').trim();
   const f = String(fonte || '').trim();

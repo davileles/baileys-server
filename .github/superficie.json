@@ -326,6 +326,7 @@
         "export function melhorCupom",
         "export function melhorCupomAplicavel",
         "export function monitorDoGrupo",
+        "export function nichosSoDaFonte",
         "export function normalizar",
         "export function podeCapturar",
         "export function precoAnunciadoDe",

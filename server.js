@@ -59,7 +59,7 @@ import QRCode from 'qrcode';
 import {
   carregarRadarConfig, salvarRadarConfig, radarConfig,
   radarFontes, radarDestinos, ehFonteRadar,
-  trilhas, salvarTrilhas, destinosGerais, destinosDasTrilhas, destinosDaOferta, explicarRoteamento, detalharRoteamento, nichoDaFonte,
+  trilhas, salvarTrilhas, destinosGerais, destinosDasTrilhas, destinosDaOferta, explicarRoteamento, detalharRoteamento, nichoDaFonte, nichosSoDaFonte,
   ehDestinoDeNicho,
   comRodapeExtra, rodapeExtraParaGrupo,
   comTagDoGrupo, previewComTagDoGrupo,
@@ -6214,9 +6214,13 @@ async function _despacharOfertaParaDestinos(mensagem, imagem, oferta, opcoes = {
   }
 
   if (!alvos.length) {
-    // Fonte so de nicho e produto que o classificador nao confirmou no nicho:
-    // nao e erro de configuracao, e oferta possivelmente fora do nicho.
-    const _nichoFonte = nichoDaFonte(_rota.fonte);
+    // Fonte so de nicho (de um ou de varios, 07/12/2026) e produto que o
+    // classificador nao confirmou no nicho: nao e erro de configuracao, e
+    // oferta possivelmente fora do nicho.
+    const _nichosFonte = nichosSoDaFonte(_rota.fonte);
+    // Curadoria barrou um dos nichos da fonte: vale a mensagem (e o descarte sem card) da curadoria.
+    const _nichoFonte = (_rota.nichoBarrado && _nichosFonte.includes(_rota.nichoBarrado))
+      ? _rota.nichoBarrado : (_nichosFonte.join(' + ') || null);
     // Categoria confirmada no proprio nicho, mas a curadoria do grupo de nicho
     // reprovou (marca/serie/queda em tsp/categorias.json): dizer isso, e nao
     // "o classificador nao confirmou" (19/11/2026: 7 casos lidos como erro).
@@ -10848,13 +10852,17 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
     // classificador nao confirmou no nicho: antes virava card "fora do nicho?".
     // Agora sai so nos grupos gerais — e, se so tinha passado pelo rigor mais
     // leve do nicho, e descartada (03/12/2026, SEM CARD NO AUTO-ENVIO).
+    // Desde 07/12/2026 vale tambem para fonte que alimenta mais de um nicho e
+    // nenhuma trilha geral (#63931, "OFERTAS INSANAS DA BLACK").
     let _soGerais = false;
     if (_elegivelAuto && _semCard) {
       try {
         const _rt = rotaDeRoteamento(oferta);
-        const _nf = nichoDaFonte(_rt.fonte);
-        if (_nf && trilhas().length && !destinosDaOferta(_rt).length
-            && !(_rt.nichoBarrado && _rt.nichoBarrado === _nf)) {
+        // Fonte so de nicho, de um OU de varios (07/12/2026, #63931).
+        const _nfs = nichosSoDaFonte(_rt.fonte);
+        const _nf = _nfs.join(' + ');
+        if (_nfs.length && trilhas().length && !destinosDaOferta(_rt).length
+            && !(_rt.nichoBarrado && _nfs.includes(_rt.nichoBarrado))) {
           if (_filtro?.soNicho || !destinosGerais().length) {
             oferta.status = 'rejeitado';
             oferta.motivoFila = 'fora do nicho ' + _nf + ' (fonte dedicada ao nicho)'
