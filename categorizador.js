@@ -178,6 +178,10 @@ export function semearCacheTrilhas(mapa = {}) {
 // A trilha e comparada segmento a segmento, nunca por substring solta: o
 // caminho "Cozinha > Organizacao > Garrafas Termicas > Recipientes Termicos
 // para Bebidas" contem a palavra "Bebidas" e e uma caneca.
+// Desde a taxonomia v26 (07/12/2026, decisao do Davi) copo e garrafa termica
+// CONTAM como Bebidas: esse caminho entra pelo segmento exato "Recipientes
+// Termicos para Bebidas" em segmentosAmazon, nao pela palavra solta. Caneca,
+// taca e xicara seguem fora (bloqueio no titulo e segmento "Canecas e Copos").
 function porTrilha(caminho) {
   if (!caminho) return null;
   const segmentos = String(caminho).split('>').map(s => normSing(s)).filter(Boolean);
