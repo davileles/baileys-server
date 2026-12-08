@@ -280,6 +280,7 @@ import { iniciarNotasShopee, estadoNotasShopee, tarefaParaExtensao, pedirRelator
   salvarConfigCompartilhada as salvarConfigNotasShopee, sincronizarEmpresa as sincronizarEmpresaNotas, importarXmlEmitente, emitirMes as emitirMesNotasShopee, emitirTeste as emitirTesteNotasShopee,
   marcarNota as marcarNotaShopee, baixarDanfse, previaDps, emitirAvulsa as emitirAvulsaNotas,
   cancelarNota as cancelarNotaShopee, reemitirNota as reemitirNotaShopee, salvarTomadores as salvarTomadoresNotas } from './notas-shopee.js';
+import { diagnosticoComissaoShopee } from './notas-shopee-diag.js';
 import { atenderLongPollPaginasAmazon, registrarResultadoPaginaAmazon, estadoPaginasAmazon } from './paginas-amazon.js';
 import { iniciarPaginasMl, pedirPaginaMl, atenderLongPollPaginasMl, registrarResultadoPaginaMl, estadoPaginasMl, configurarAvisosPaginasMl, testarVerificacaoMl, zerarContagemPaginasMl } from './paginas-ml.js';
 
@@ -24703,6 +24704,58 @@ app.get('/notas-shopee', async (req, res) => {
   await Promise.race([sincronizarEmpresaNotas({ maxIdadeMs: 60000 }).catch(() => {}), new Promise(ok => setTimeout(ok, 5000))]);
   res.json(estadoNotasShopee());
 });
+// Diagnóstico (só leitura, 08/12/2026): qual número da Open API da Shopee bate com a
+// nota emitida para a própria Shopee. Roda uma vez por mês pedido e guarda o resultado
+// no volume; o resumo também sai no log ([NFSE-DIAG]) para leitura pelo Railway.
+const NFSE_DIAG_PATH = SESSAO_DIR + '/nfse_diag_shopee.json';
+let _nfseDiagRodando = false;
+function lerNfseDiag() { try { return JSON.parse(readFileSync(NFSE_DIAG_PATH, 'utf-8')) || {}; } catch (_) { return {}; } }
+function contextoNotasDoMes(mes) {
+  const e = estadoNotasShopee();
+  const m = (e.meses || []).find(x => x.mes === mes) || null;
+  const soma = (l, f) => Math.round((l || []).reduce((s, x) => s + (Number(f(x)) || 0), 0) * 100) / 100;
+  return {
+    vendedores: m ? { notas: (m.notas || []).length, totalNotas: soma(m.notas, n => n.valor), totalEmitido: m.totalEmitido,
+                      totalFora: soma(m.fora, f => f.loja && f.loja.valor), lojasFora: (m.fora || []).length,
+                      relatorioTotal: m.relatorio ? m.relatorio.total : null } : null,
+    avulsasRecentes: (e.avulsas || []).filter(a => !a.teste).slice(0, 8).map(a => ({ nome: String(a.nome || '').slice(0, 40), valor: a.valor, status: a.status, criadaEm: a.criadaEm })),
+  };
+}
+async function rodarNfseDiag(mes) {
+  if (_nfseDiagRodando) return { ok: false, erro: 'diagnóstico já em andamento' };
+  _nfseDiagRodando = true;
+  try {
+    const r = await diagnosticoComissaoShopee(mes, { chamarShopee, log: (t) => console.log(t) });
+    r.notas = contextoNotasDoMes(mes);
+    const tudo = lerNfseDiag(); tudo[mes] = r;
+    try { escreverAtomico(NFSE_DIAG_PATH, JSON.stringify(tudo), 'utf-8'); } catch (e) { console.error('[NFSE-DIAG] falha ao gravar:', e.message); }
+    // Resumo no log, em linhas curtas (o Railway corta linha longa).
+    const linha = (rot, o) => console.log('[NFSE-DIAG] ' + mes + ' ' + rot + ' ' + JSON.stringify(o).slice(0, 1400));
+    linha('campos', { campos: r.campos, aceitaCompleteTime: r.aceitaCompleteTime, temValidatedReport: r.temValidatedReport });
+    linha('recusados', r.recusados || {});
+    linha('notas', r.notas);
+    for (const k of ['porCompra', 'porConclusao']) {
+      const p = r[k] || {};
+      linha(k + ' resumo', { erro: p.erro, indisponivel: p.indisponivel, metodo: p.metodo, paginas: p.paginas, conversoes: p.conversoes, pedidos: p.pedidos, itens: p.itens, somaNo: p.somaNo, somaItem: p.somaItem });
+      linha(k + ' statusPedido', p.porStatusPedido || {});
+      linha(k + ' statusItem', p.porStatusItem || {});
+      linha(k + ' fraude', p.porFraude || {});
+    }
+    return r;
+  } catch (e) {
+    console.error('[NFSE-DIAG] erro:', e.message);
+    return { ok: false, mes, erro: e.message };
+  } finally { _nfseDiagRodando = false; }
+}
+app.get('/notas-shopee/diagnostico-comissao', async (req, res) => {
+  if (!exigirRaizNotas(req, res)) return;
+  const mes = String(req.query.mes || '').trim();
+  if (!/^\d{6}$/.test(mes)) return res.status(400).json({ ok: false, erro: 'mes=AAAAMM' });
+  if (req.query.rodar === '1') { rodarNfseDiag(mes).catch(() => {}); return res.json({ ok: true, iniciado: true, mes }); }
+  res.json({ ok: true, rodando: _nfseDiagRodando, resultado: lerNfseDiag()[mes] || null });
+});
+// Uma vez: novembro/2026 (mês da nota de R$ 1.845,12 emitida à Shopee), 6 min depois do boot.
+setTimeout(() => { if (!(lerNfseDiag()['202611'] || {}).ok) rodarNfseDiag('202611').catch(() => {}); }, 6 * 60000).unref();
 app.post('/notas-shopee/config', async (req, res) => {
   if (!exigirRaizNotas(req, res)) return;
   try { res.json(Object.assign({ ok: true }, await salvarConfigNotasShopee(req.body || {}))); }
