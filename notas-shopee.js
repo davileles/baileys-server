@@ -75,13 +75,16 @@ export const PROGRAMAS_NOTA = {
 // Nome do programa que entra na tag {programa} da descrição da nota.
 export const PROGRAMAS_NOME = { amazon: 'Amazon', mercadolivre: 'Mercado Livre', shopee_afiliado: 'Shopee', shopee: 'Shopee' };
 
+// Calibragem única do dia de início (08/12/2026): ver iniciarNotasShopee.
+const CALIBRAGEM_DIA_INICIO = '2026-12-08';
+
 const CONFIG_PADRAO = {
   // Emissão (19/11/2026, mesmas opções do Gestão CDV — notas-fiscais.js do painel-cdv):
   // modo 'desligado' = nada roda sozinho; 'homologacao' = busca o relatório, só sai teste;
   // 'producao' = notas válidas (botão Emitir); emitirAuto = em produção, emite sozinho.
   modo: 'homologacao',
   emitirAuto: false,
-  diaInicio: 5,                 // a partir de que dia do mês busca o relatório do mês anterior (folga para o relatório assentar)
+  diaInicio: 2,                 // a partir de que dia do mês busca o relatório do mês anterior; sem relatório na Shopee, tenta de novo 1× por dia
   competencia: 'emissao',       // 'emissao' | 'pagamento' | 'mes' (no relatório mensal, pagamento = último dia do mês da comissão)
   horaIni: 9, horaFim: 20,      // janela (SP) para buscar/emitir
   agrupar: true,                // uma nota por CNPJ/CPF
@@ -147,6 +150,9 @@ export function iniciarNotasShopee(sessaoDir, opcoes = {}) {
       migrarModo(lido.config || {});
     }
   } catch (e) { console.error('[NFSE] Estado ilegível, começando vazio:', e.message); }
+  // Calibragem única (08/12/2026, pedido do Davi): busca e emissão a partir do dia 2.
+  // Depois dela vale o que for salvo no painel.
+  if (E.calibragemDiaInicio !== CALIBRAGEM_DIA_INICIO) { E.config.diaInicio = 2; E.calibragemDiaInicio = CALIBRAGEM_DIA_INICIO; }
   // Nota que estava "emitindo" quando o processo caiu: resultado incerto.
   for (const m of Object.values(E.meses || {})) for (const n of m.notas || []) if (n.status === 'emitindo') n.status = 'incerta';
   if (!Array.isArray(E.avulsas)) E.avulsas = [];
@@ -287,6 +293,17 @@ function ultimoDiaDoMes(mesId) {
   return d.toISOString().slice(0, 10);
 }
 function mesTexto(mesId) { return mesId.slice(4, 6) + '/' + mesId.slice(0, 4); }
+// Próxima manhã (hora de início da janela, SP), em ms — usado para tentar de novo no dia seguinte.
+function proximaManhaMs() {
+  const d = agoraSp();
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, Number(E.config.horaIni) || 9) + 3 * 3600e3;
+}
+function diaMesSp(ms) { const d = new Date(ms - 3 * 3600e3); return String(d.getUTCDate()).padStart(2, '0') + '/' + String(d.getUTCMonth() + 1).padStart(2, '0'); }
+function reais(v) { return 'R$ ' + Number(v || 0).toFixed(2).replace('.', ',').replace(/\B(?=(\d{3})+(?!\d))/g, '.'); }
+// Relatório que vale: o que veio vazio da extensão (mês ainda não publicado pela Shopee) não conta.
+function temRelatorio(m) {
+  return !!(m && m.relatorio && !(m.relatorio.origem === 'extensao' && !m.relatorio.linhas && !(m.notas || []).length));
+}
 
 // ── Certificado A1 ───────────────────────────────────────────────────────────
 function chaveCifra() {
@@ -478,6 +495,27 @@ export function receberRelatorio(b = {}) {
     return { ok: true, registrado: 'erro' };
   }
   const itens = Array.isArray(b.itens) ? b.itens : [];
+  // Relatório vazio do mês anterior vindo da extensão = a Shopee ainda não publicou o mês.
+  // Não vale como relatório: tenta de novo no dia seguinte, 1× por dia, até vir (08/12/2026).
+  const antes = E.meses[mesId];
+  if (!itens.length && b.origem !== 'arquivo' && mesId === mesAnterior() && !((antes && antes.notas) || []).length) {
+    const m = antes || (E.meses[mesId] = { notas: [], fora: [] });
+    delete m.relatorio;
+    const tent = ((m.semDados && m.semDados.tentativas) || 0) + 1;
+    m.semDados = { em: new Date().toISOString(), tentativas: tent, avisado: !!(m.semDados && m.semDados.avisado) };
+    m.proximaBuscaEm = proximaManhaMs();
+    m.erroRelatorio = { em: m.semDados.em, erro: 'a Shopee ainda não tem o relatório de ' + mesTexto(mesId) + ' (tentativa ' + tent + '); nova busca em ' + diaMesSp(m.proximaBuscaEm), url: '' };
+    if (E.tarefa && E.tarefa.mes === mesId) E.tarefa = null;
+    gravar();
+    registrarLog('Relatório de ' + mesTexto(mesId) + ' ainda não está na Shopee (tentativa ' + tent + '); nova busca em ' + diaMesSp(m.proximaBuscaEm));
+    if (tent >= 6 && !m.semDados.avisado) {
+      m.semDados.avisado = true; gravar();
+      avisar('atencao', 'nfse:sem-relatorio:' + mesId, 'Relatório mensal da Shopee ainda não saiu',
+        '🧾 *Notas fiscais da Shopee: relatório de ' + mesTexto(mesId) + ' ainda não apareceu*\n\nJá foram ' + tent + ' buscas em dias diferentes e a Shopee não lista o mês. Sigo tentando 1× por dia.\n\n'
+        + 'Se o relatório já aparece para você em https://affiliate.shopee.com.br/report/monthly_report, importe o CSV do mês no painel do Tica Promos → Resultados → 🧾 Notas Fiscais.', 24 * 3600e3);
+    }
+    return { ok: true, registrado: 'vazio', notas: 0, fora: 0 };
+  }
   // Conferência da escala do valor contra o que a tela mostrou.
   for (const a of (b.amostra || []).slice(0, 5)) {
     const it = itens.find(x => String(x.shopId) === String(a.shopId));
@@ -493,10 +531,11 @@ export function receberRelatorio(b = {}) {
   const ignoradas = new Set((antigo.notas || []).filter(n => n.status === 'ignorada').map(n => n.chave));
   const final = notas.map(n => travadas.get(n.chave) || Object.assign(n, ignoradas.has(n.chave) ? { status: 'ignorada' } : {}));
   for (const [k, n] of travadas) if (!final.some(x => x.chave === k)) final.push(n);
-  E.meses[mesId] = {
+  // Marcas do aviso de conclusão sobrevivem à reimportação; semDados/proximaBuscaEm/erroRelatorio somem de propósito.
+  E.meses[mesId] = Object.assign({
     notas: final, fora,
     relatorio: { em: new Date().toISOString(), origem: b.origem === 'arquivo' ? 'arquivo' : 'extensao', linhas: itens.length, total: Math.round(final.reduce((s, n) => s + n.valor, 0) * 100) / 100 },
-  };
+  }, antigo.avisoPendente ? { avisoPendente: true } : {}, antigo.avisoConcluidoEm ? { avisoConcluidoEm: antigo.avisoConcluidoEm } : {});
   if (E.tarefa && E.tarefa.mes === mesId) E.tarefa = null;
   gravar();
   registrarLog('Relatório de ' + mesTexto(mesId) + ' recebido: ' + final.length + ' notas, ' + fora.length + ' fora');
@@ -759,9 +798,12 @@ async function trabalho() {
   if (cfg.modo === 'desligado' || !naJanela()) return;
   const dia = agoraSp().getUTCDate();
   const alvo = mesAnterior();
+  await avisarConclusao(alvo);   // entrega pendente do aviso de conclusão (ex.: WhatsApp estava fora)
   if (dia >= (Number(cfg.diaInicio) || 1)) {
     const m = E.meses[alvo];
-    if (!m || !m.relatorio) {
+    if (!temRelatorio(m)) {
+      // Shopee ainda sem o mês: uma busca por dia (proximaBuscaEm), até o relatório vir.
+      if (m && m.proximaBuscaEm && Date.now() < m.proximaBuscaEm) return;
       if (!E.tarefa || E.tarefa.mes !== alvo) pedirRelatorio(alvo, 'mensal');
       return;
     }
@@ -779,6 +821,39 @@ async function trabalho() {
     return;
   }
   for (const k of mesesComPendente.sort()) await emitirMes(k, { origem: 'automático' });
+}
+
+// Emissão do mês concluída com sucesso: mensagem no grupo do operador (pedido do Davi, 08/12/2026).
+// Uma vez por mês; só marca como avisado quando a mensagem foi entregue (senão o trabalho tenta de novo).
+async function avisarConclusao(mesId) {
+  const m = E.meses[mesId];
+  if (!m || !m.avisoPendente || m.avisoConcluidoEm || _emitindo || !_avisar) return;
+  const notas = m.notas || [];
+  if (notas.some(n => ['pendente', 'incerta', 'erro', 'emitindo'].includes(n.status))) return;
+  const emitidas = notas.filter(n => n.status === 'emitida' && !n.foraDoSistema);
+  if (!emitidas.length) return;
+  const total = emitidas.reduce((s, n) => s + n.valor, 0);
+  const outras = [];
+  const ign = notas.filter(n => n.status === 'ignorada').length;
+  const fora = notas.filter(n => n.status === 'emitida' && n.foraDoSistema).length;
+  const canc = notas.filter(n => n.status === 'cancelada').length;
+  if (ign) outras.push(ign + ' ignorada(s)');
+  if (fora) outras.push(fora + ' emitida(s) por fora');
+  if (canc) outras.push(canc + ' cancelada(s)');
+  if ((m.fora || []).length) outras.push(m.fora.length + ' loja(s) fora da emissão');
+  let r = null;
+  try {
+    r = await _avisar({ nivel: 'info', destino: 'operador', origem: 'nfse', chave: 'nfse:concluida:' + mesId, janelaMs: 30 * 60000,
+      titulo: 'Notas fiscais da Shopee ' + mesTexto(mesId) + ' emitidas',
+      corpo: '🧾 *Notas fiscais da Shopee — ' + mesTexto(mesId) + '* ✅\n\nEmissão concluída: ' + emitidas.length + ' nota(s), total ' + reais(total) + '.'
+        + (outras.length ? '\n' + outras.join(' · ') + '.' : '')
+        + '\n\nPDFs no painel do Tica Promos → Resultados → 🧾 Notas Fiscais.' });
+  } catch (_) {}
+  if (r && r.enviado) {
+    m.avisoConcluidoEm = new Date().toISOString(); delete m.avisoPendente;
+    gravar();
+    registrarLog('Aviso de emissão concluída de ' + mesTexto(mesId) + ' enviado ao grupo do operador');
+  }
 }
 
 export async function emitirMes(mesId, { origem = 'painel', so = null } = {}) {
@@ -803,6 +878,7 @@ export async function emitirMes(mesId, { origem = 'painel', so = null } = {}) {
       await new Promise(r => setTimeout(r, 1500 + Math.random() * 1500));
     }
   } finally { _emitindo = false; }
+  if (ok > 0 && !m.avisoConcluidoEm) { m.avisoPendente = true; gravar(); }
   const total = m.notas.filter(n => n.status === 'emitida').reduce((s, n) => s + n.valor, 0);
   registrarLog('Emissão ' + mesTexto(mesId) + ' (' + origem + '): ' + ok + ' emitida(s), ' + falhas.length + ' falha(s)');
   if (falhas.length) avisar('critico', 'nfse:falhas:' + mesId, 'Notas fiscais (Shopee) com falha',
@@ -811,6 +887,7 @@ export async function emitirMes(mesId, { origem = 'painel', so = null } = {}) {
     + '\n\nDetalhes no painel → Resultados → 🧾 Notas Fiscais.', 6 * 3600e3);
   else if (ok) avisar('info', 'nfse:ok:' + mesId, 'Notas fiscais Shopee ' + mesTexto(mesId) + ' emitidas',
     ok + ' nota(s) emitida(s); total emitido no mês R$ ' + total.toFixed(2));
+  if (!falhas.length) await avisarConclusao(mesId);
   return { ok: true, emitidas: ok, falhas };
 }
 

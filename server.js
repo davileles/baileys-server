@@ -887,6 +887,7 @@ function gerarIdAlerta() {
  *   origem    rotulo curto da area (ml, radar, watchdog, whatsapp, amazon...)
  *   ofertaId  liga o alerta a uma oferta da fila, quando houver
  *   janelaMs  throttle proprio; 0 desliga
+ *   destino   grupo de GRUPOS que recebe mesmo fora da regra do nível (ex. 'operador' num aviso info pedido pelo operador)
  */
 async function registrarAlerta(a = {}) {
   const nivel = NIVEIS_ALERTA.includes(a.nivel) ? a.nivel : 'info';
@@ -925,7 +926,7 @@ async function registrarAlerta(a = {}) {
   alertas.unshift(reg);
   if (alertas.length > ALERTAS_MAX) alertas.length = ALERTAS_MAX;
 
-  const destino = a.soRegistrar ? null : DESTINO_POR_NIVEL[nivel];
+  const destino = a.soRegistrar ? null : (a.destino || DESTINO_POR_NIVEL[nivel]);
   if (destino && GRUPOS[destino]) {
     try {
       await enviarMensagem(GRUPOS[destino], { text: reg.corpo || reg.titulo });
