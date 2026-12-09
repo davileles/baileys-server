@@ -4023,7 +4023,7 @@ function formatarMensagemCDV(d) {
   if (ehPagante(d)) return formatarMensagemPaganteCDV(d);
   var n = '\n';
   var rodape = '`Dica de emissão encontrada por @davileles - Clube do Viajante`';
-  var balcao = '`Faça parte do Balcão clicando aqui: https://pay.hub.la/TkIbYhix67evTSu1be7c`';
+  var balcao = '`Compre essa passagem no Balcão com um dos membros do Clube clicando aqui: https://ir.clubedoviajante.com.br/balcao`';
   var cpm = PROGRAMAS_CPM[programaCanonico(d.programa)] || 0;
   // Título usa SEMPRE o MENOR valor entre os trechos. d.pontos pode vir como
   // um número só ("458600"), com separador ("102.000") ou com os dois trechos
@@ -11964,7 +11964,9 @@ async function processarMensagem(msg, ctx = CTX_PRINCIPAL) {
       texto.includes('Dica de emissao encontrada por @davileles') ||
       texto.includes('Dica de emissão encontrada por @davileles') ||
       texto.includes('Faca parte do Balcao clicando aqui') ||
-      texto.includes('Faça parte do Balcão clicando aqui')
+      texto.includes('Faça parte do Balcão clicando aqui') ||
+      texto.includes('no Balcao com um dos membros do Clube') ||
+      texto.includes('no Balcão com um dos membros do Clube')
     )) { return; }
 
     // Radar de marketplace: sai antes do buffer de agrupamento, que e do
