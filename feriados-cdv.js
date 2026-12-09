@@ -261,9 +261,12 @@ export function formatarIntervalo(inicio, fim) {
 export function blocoFeriadosTexto(encaixes) {
   return (encaixes || []).map(e =>
     TITULO_FERIADO_EMOJI + ' *' + e.titulo + '*\n'
-    + 'Ida ' + formatarListaDatas(e.idas) + ' · Volta ' + formatarListaDatas(e.voltas)
+    + 'Ida ' + negritoWa(formatarListaDatas(e.idas)) + ' · Volta ' + negritoWa(formatarListaDatas(e.voltas))
   ).join('\n\n');
 }
+
+// Negrito do WhatsApp nas listas de datas do bloco (asterisco colado no texto).
+function negritoWa(s) { return s ? '*' + s + '*' : s; }
 
 // ── Titulo ───────────────────────────────────────────────────────────────────
 // O titulo e a primeira linha nao vazia, em negrito (*...*). Os dois destaques
