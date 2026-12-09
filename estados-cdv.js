@@ -278,7 +278,9 @@ export function planejarCopiasEstado(dados, grupos, reservados, extrairDatasISO)
  */
 export function rotaDoTitulo(mensagem) {
   const linha = String(mensagem || '').split('\n').find(l => l.trim()) || '';
-  const m = linha.replace(/^\*+/, '').match(/^\s*([^*\n]+?)\s+-\s+([^*\n]+?)(?:\s+(?:por|em)\s|\*|$)/i);
+  // Titulo destacado (🔥 minimo historico / 🏖️ feriado) leva os emojis na
+  // frente; o sufixo do destaque fica depois do " por " e nao atrapalha.
+  const m = linha.replace(/^\*+/, '').replace(/^[\s\u{1F525}\u{1F3D6}\uFE0F]+/u, '').match(/^\s*([^*\n]+?)\s+-\s+([^*\n]+?)(?:\s+(?:por|em)\s|\*|$)/i);
   if (!m) return null;
   return { origem: m[1].trim(), destino: m[2].trim() };
 }

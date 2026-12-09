@@ -166,7 +166,9 @@ import {
   entradaCdv, gruposEntradaCdv, estadosCdv, gruposEstadoCdv,
   CATEGORIAS_OFERTA_CDV, categoriasBloqueadasCdv, ehCategoriaOfertaBloqueadaCdv,
 } from './config-cdv.js';
-import { UFS, planejarCopiasEstado, rotaDoTitulo } from './estados-cdv.js';
+import { UFS, planejarCopiasEstado, rotaDoTitulo, ufDoLocal } from './estados-cdv.js';
+// Selo de feriado nas mensagens de emissao (regra pura; espelho em gestor-cdv/feriados-cdv.js).
+import { encaixesDaEmissao, inserirBlocoFeriados, tituloComMinimo } from './feriados-cdv.js';
 
 // ── AGENDA DE WORKFLOWS DO GITHUB ACTIONS ────────────────────────────────────
 // O cron do Actions degradou na conta (de 15 disparos/dia para 2-5, em horarios
@@ -3888,9 +3890,20 @@ function linkPrograma(programa, origem, busca) {
 
 // Monta os parametros de busca a partir dos dados da emissao.
 // Regra: primeira data de ida; se houver volta, a ULTIMA data de volta.
-function buscaDaEmissao(d) {
+// Com encaixe de feriado (feriados-cdv.js), a busca abre no feriado mais
+// proximo: primeira ida e ultima volta DESSE encaixe.
+function buscaDaEmissao(d, encaixes) {
   const bo = iataDaCidade(d.origem), bd = iataDaCidade(d.destino);
   if (!bo || !bd) return null;   // cidade fora da tabela IATA: link continua o padrao
+  const enc = encaixes && encaixes[0];
+  if (enc && enc.idas.length && enc.voltas.length) {
+    return {
+      bo, bd,
+      bi: enc.idas[0],
+      bv: enc.voltas[enc.voltas.length - 1],
+      bc: /execut|business/i.test(d.cabine || '') ? 'exec' : 'eco',
+    };
+  }
   const idas = extrairDatasISO(d.datasIda);
   if (!idas.length) return null;
   const bi = idas[0];
@@ -4016,7 +4029,20 @@ function formatarMensagemPaganteCDV(d) {
   msg += '✈️ *CIA AÉREA* '+(normalizarCia(d.cia)||'-')+n+n;
   msg += '🔗 *LINK* '+(String(d.link||'').trim()||'-')+n+n;
   msg += rodape;
-  return msg;
+  return inserirBlocoFeriados(msg, encaixesFeriadoCDV(d));
+}
+
+// Encaixes de feriado da emissao (feriados-cdv.js), calculados UMA vez por
+// mensagem: alimentam o bloco abaixo do titulo e o link de busca. Sem tipoVoo,
+// "nacional" = as duas pontas com estado brasileiro (mesma regra das copias
+// por estado). Erro aqui nunca derruba a mensagem: sai sem selo.
+function encaixesFeriadoCDV(d) {
+  try {
+    return encaixesDaEmissao(d, extrairDatasISO, undefined, { ehBrasil: (cod, nome) => !!ufDoLocal(cod, nome) });
+  } catch (e) {
+    console.warn('[FERIADO] Falha ao calcular encaixes:', e.message);
+    return [];
+  }
 }
 
 function formatarMensagemCDV(d) {
@@ -4035,7 +4061,8 @@ function formatarMensagemCDV(d) {
   var num = pontosNums.length ? Math.min.apply(null, pontosNums) : 0;
   var valR = cpm > 0 ? Math.round((num/1000)*cpm) : 0;
   var valStr = valR > 0 ? 'R$ '+valR.toLocaleString('pt-BR') : '-';
-  var link = linkPrograma(d.programa, 'alerta', buscaDaEmissao(d));
+  var encaixes = encaixesFeriadoCDV(d);
+  var link = linkPrograma(d.programa, 'alerta', buscaDaEmissao(d, encaixes));
   var trecho = d.tipoVoo === 'internacional' ? ' o trecho em '+rotuloCabine(d.cabine) : '';
   var pts = num > 0 ? num.toLocaleString('pt-BR') : (d.pontos||'-');
   var msg = '';
@@ -4049,7 +4076,7 @@ function formatarMensagemCDV(d) {
   msg += '✈️ *CIA AÉREA* '+normalizarCia(d.cia)+n+n;
   msg += '🔗 *LINK* '+link+n+n;
   msg += rodape;
-  return msg;
+  return inserirBlocoFeriados(msg, encaixes);
 }
 
 // ── REGISTRO DE PASSAGEM NO PROXY + HISTÓRICO 180 DIAS ───────────────────────
@@ -4082,17 +4109,11 @@ const TITULO_MIN_SUFIXO = ' - bateu o mínimo histórico!';
 // Destaca a primeira linha (o título em negrito) da mensagem: 🔥 na frente e a
 // chamada no fim. Idempotente — mensagem já marcada (reprocessada, editada no
 // painel ou remontada pelo gerador) volta intacta, sem 🔥 duplicado.
+// Com o destaque de feriado (🏖️) os dois viram um título só, em qualquer
+// ordem: *🔥🏖️ X - bateu o mínimo histórico e tem data no feriado!*
+// (tituloComMinimo em feriados-cdv.js, que usa o mesmo TITULO_MIN_SUFIXO).
 function destacarTituloMinimo(msg) {
-  const linhas = String(msg == null ? '' : msg).split('\n');
-  let i = 0;
-  while (i < linhas.length && !linhas[i].trim()) i++;
-  if (i >= linhas.length) return msg;
-  const t = linhas[i];
-  if (t.indexOf('🔥') !== -1 || t.indexOf(TITULO_MIN_SUFIXO) !== -1) return msg;
-  const m = t.match(/^\*(.+)\*\s*$/);
-  linhas[i] = m ? '*🔥 ' + m[1] + TITULO_MIN_SUFIXO + '*'
-                : '🔥 ' + t + TITULO_MIN_SUFIXO;
-  return linhas.join('\n');
+  return tituloComMinimo(msg);
 }
 
 function appendHistoricoMensagem(msg, hist180) {
@@ -20675,7 +20696,11 @@ app.post('/painel/mesclar', (req, res) => {
   const blocoVoltaVazio = /(🛬 \*DATAS DE VOLTA\*\n)-\n/;
   if (datasVoltaO2 && blocoVoltaVazio.test(o1.mensagemFormatada||'')) {
     o1.mensagemFormatada = (o1.mensagemFormatada||'').replace(blocoVoltaVazio, '$1' + datasVoltaO2 + '\n');
-    if (o1.dadosExtraidos) o1.dadosExtraidos.datasVolta = datasVoltaO2;
+    if (o1.dadosExtraidos) {
+      o1.dadosExtraidos.datasVolta = datasVoltaO2;
+      // So-ida nunca tem selo de feriado; com a volta injetada pode passar a ter.
+      o1.mensagemFormatada = inserirBlocoFeriados(o1.mensagemFormatada, encaixesFeriadoCDV(o1.dadosExtraidos));
+    }
   } else {
     o1.mensagemFormatada = (o1.mensagemFormatada||'').trim()+'\n\n'+(o2.mensagemFormatada||'').trim();
   }

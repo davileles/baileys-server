@@ -610,6 +610,18 @@
         "export function relatorioNotas(",
         "export function registrarCapturaFonte("
       ]
+    },
+    "feriados-cdv.js": {
+      "minLinhas": 250,
+      "obrigatorio": [
+        "export function encaixesDaEmissao(",
+        "export function inserirBlocoFeriados(",
+        "export function tituloComMinimo(",
+        "export function destacarTituloFeriado(",
+        "export function aplicarFeriados(",
+        "export function feriadoDaData(",
+        "export function perfilDaEmissao("
+      ]
     }
   }
 }

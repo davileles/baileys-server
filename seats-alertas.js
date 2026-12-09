@@ -26,6 +26,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 import fs from 'fs';
 import crypto from 'crypto';
+import { feriadoDaData, formatarIntervalo } from './feriados-cdv.js';
 
 const ARQ_ESTADO        = './sessao/seats_alertas.json';
 const GRUPO_PADRAO      = '120363413135474473@g.us';   // "Alertas Seats.aero"
@@ -166,6 +167,9 @@ function blocoAlerta(a, { link, recebidoEm, cidades }) {
   linhas.push('✈️ ' + nomeLocal(a.origem, cidades) + ' → ' + nomeLocal(a.destino, cidades));
   linhas.push('💺 ' + nomeCabine(a.cabine) + ' · 🎟️ ' + nomePrograma(a.programa));
   linhas.push('📅 ' + dataBR(a.data));
+  // Data dentro de um feriado nacional prolongado (regra de feriados-cdv.js).
+  const fer = feriadoDaData(String(a.data || '').slice(0, 10));
+  if (fer) linhas.push('🏖️ Data no ' + fer.nome + ' (' + formatarIntervalo(fer.inicio, fer.fim) + ')');
   const voos = [...(a.voos || [])].sort((x, y) => (x.pontos ?? Infinity) - (y.pontos ?? Infinity));
   for (const v of voos) {
     const rotaExtra = v.rota && v.rota !== a.origem + '/' + a.destino ? ' · ' + v.rota.replace(/\//g, '→') : '';
