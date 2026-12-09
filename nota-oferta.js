@@ -20,6 +20,11 @@
 // que ia sair sozinha so sai nas trilhas em que passou; se nao passou em
 // nenhuma, e descartada com o motivo. Envio manual, card aprovado, cupom, lista,
 // monitor de precos e Awin nunca passam por aqui.
+//
+// Desde 09/12/2026 (decisao do Davi): na trilha geral, oferta sem queda
+// comprovada pelo historico (nem menor preco em 90 dias, nem abaixo da mediana
+// de 30 dias) so passa com desconto >= minDescontoGeralSemQueda (35; 0 desliga).
+// Editavel em POST /mkt/notas/config.
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'fs';
 import { trilhas, chaveDedupProduto } from './radar-amazon.js';
 import { sinaisParaNota } from './monitor-precos.js';
@@ -34,6 +39,7 @@ export const NOTA_PADRAO = {
   modo: 'sombra',               // 'off' | 'sombra' | 'ativo'
   minGeral: 40,                 // trilha geral
   minGeralProdutoNicho: 75,     // produto de nicho confirmado entrando na trilha geral
+  minDescontoGeralSemQueda: 35, // trilha geral: sem queda comprovada pelo historico, exige este % de desconto (0 desliga)
   minNichoPadrao: 40,           // trilha de nicho sem valor proprio
   minNicho: {},                 // { <categoria>: nota }
   janelaFontesH: 6,             // janela para contar outras fontes com o mesmo produto
@@ -79,6 +85,7 @@ function normalizarCfg(b = {}, base = NOTA_PADRAO) {
   if (['off', 'sombra', 'ativo'].includes(b.modo)) out.modo = b.modo;
   out.minGeral = num(b.minGeral, 0, 100, out.minGeral);
   out.minGeralProdutoNicho = num(b.minGeralProdutoNicho, 0, 100, out.minGeralProdutoNicho);
+  out.minDescontoGeralSemQueda = num(b.minDescontoGeralSemQueda, 0, 100, out.minDescontoGeralSemQueda);
   out.minNichoPadrao = num(b.minNichoPadrao, 0, 100, out.minNichoPadrao);
   out.janelaFontesH = num(b.janelaFontesH, 1, 48, out.janelaFontesH);
   if (typeof b.calibragem === 'string') out.calibragem = b.calibragem;
@@ -171,10 +178,15 @@ export function calcularNota({ p, precoFinal, descontoPct, fonte, postadoEm }) {
   const preco = Number(precoFinal) > 0 ? Number(precoFinal) : Number(p?.preco);
   let sinais = null;
   try { sinais = sinaisParaNota(p?.asin, preco); } catch { sinais = null; }
+  let quedaComprovada = false;
   if (sinais && sinais.dias >= 2) {
-    if (sinais.recorde) soma('menor preco em 90 dias', W.recorde);
-    else if (Number.isFinite(sinais.mediana30) && preco < sinais.mediana30 * 0.98) soma('abaixo da mediana 30d', W.abaixoMediana);
-    else if (Number.isFinite(sinais.mediana30) && preco > sinais.mediana30 * 1.02) soma('acima da mediana 30d', W.acimaMediana);
+    if (sinais.recorde) {
+      soma('menor preco em 90 dias', W.recorde);
+      quedaComprovada = true;
+    } else if (Number.isFinite(sinais.mediana30) && preco < sinais.mediana30 * 0.98) {
+      soma('abaixo da mediana 30d', W.abaixoMediana);
+      quedaComprovada = true;
+    } else if (Number.isFinite(sinais.mediana30) && preco > sinais.mediana30 * 1.02) soma('acima da mediana 30d', W.acimaMediana);
   }
 
   const outras = outrasFontes(p, fonte);
@@ -192,7 +204,7 @@ export function calcularNota({ p, precoFinal, descontoPct, fonte, postadoEm }) {
 
   nota = Math.max(0, Math.min(100, Math.round(nota)));
   return { nota, partes, outrasFontes: outras.length, idadeMin: idadeMin === null ? null : Math.round(idadeMin),
-           diasSerie: sinais?.dias ?? 0 };
+           diasSerie: sinais?.dias ?? 0, quedaComprovada, descontoPct: desc };
 }
 
 function minimaDaTrilha(t, produtoDeNicho) {
@@ -216,25 +228,29 @@ export function avaliarNotaOferta({ oferta, p, precoFinal, descontoPct, fonte, p
     const entregues = (rota || []).filter(t => t.entrega).map(t => porId.get(t.id)).filter(Boolean);
     const trs = entregues.map(t => {
       const min = minimaDaTrilha(t, produtoDeNicho);
-      return { id: t.id, nome: t.nome, nicho: t.categoria || null, min, passa: calc.nota >= min };
+      const minDesc = Number(_cfg.minDescontoGeralSemQueda) || 0;
+      const barraDesc = !t.categoria && minDesc > 0 && !calc.quedaComprovada && calc.descontoPct < minDesc;
+      const passaNota = calc.nota >= min;
+      return { id: t.id, nome: t.nome, nicho: t.categoria || null, min, passa: passaNota && !barraDesc,
+               barradaPor: !passaNota ? 'nota' : (barraDesc ? 'desconto ' + calc.descontoPct + '% sem queda comprovada (minimo ' + minDesc + '%)' : null) };
     });
     const barradas = trs.filter(t => !t.passa).map(t => t.id);
     const ativo = _cfg.modo === 'ativo' && !!elegivel;
     const descartar = ativo && trs.length > 0 && barradas.length === trs.length;
     const res = {
       nota: calc.nota, partes: calc.partes, modo: _cfg.modo, outrasFontes: calc.outrasFontes,
-      idadeMin: calc.idadeMin, diasSerie: calc.diasSerie, produtoDeNicho,
+      idadeMin: calc.idadeMin, diasSerie: calc.diasSerie, produtoDeNicho, quedaComprovada: calc.quedaComprovada,
       trilhas: trs, trilhasBarradas: ativo ? barradas : [],
       descartar,
-      motivo: descartar ? ('nota ' + calc.nota + ' abaixo da minima de todas as trilhas ('
-        + trs.map(t => t.nome + ' ' + t.min).join(', ') + ')') : null,
+      motivo: descartar ? ('nota ' + calc.nota + ' — barrada em todas as trilhas ('
+        + trs.map(t => t.nome + ': ' + (t.barradaPor === 'nota' ? 'minima ' + t.min : t.barradaPor)).join(', ') + ')') : null,
     };
     _reg.unshift({
       em: new Date().toISOString(), id: oferta?.id || null, asin: p?.asin || null, loja: p?.loja || null,
       titulo: String(p?.titulo || '').slice(0, 90), preco: Number(precoFinal) || Number(p?.preco) || null,
       fonte: fonte || null, fonteNome: oferta?.grupoOrigemNome || null, categoria: cat || null,
       nota: calc.nota, partes: calc.partes, elegivel: !!elegivel, modo: _cfg.modo,
-      trilhas: trs, decisao: !elegivel ? 'card' : descartar ? 'descartada' : (ativo && barradas.length ? 'parcial' : 'sai'),
+      quedaComprovada: calc.quedaComprovada, trilhas: trs, decisao: !elegivel ? 'card' : descartar ? 'descartada' : (ativo && barradas.length ? 'parcial' : 'sai'),
     });
     if (_reg.length > REG_MAX) _reg.length = REG_MAX;
     agendarSalvarRegistros();

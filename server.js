@@ -10837,7 +10837,7 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
           trilhas: _nota.trilhas, trilhasBarradas: _nota.trilhasBarradas };
         console.log('[NOTA] #' + oferta.id + ' ' + (p.asin || '?') + ' nota ' + _nota.nota + ' ('
           + (_nota.partes.map(x => x.rotulo + ' ' + (x.pontos > 0 ? '+' : '') + x.pontos).join(', ') || 'base') + ')'
-          + (_nota.trilhas.length ? ' · ' + _nota.trilhas.map(t => t.nome + (t.passa ? ' ✓' : ' ✗') + t.min).join(', ') : '')
+          + (_nota.trilhas.length ? ' · ' + _nota.trilhas.map(t => t.nome + (t.passa ? ' ✓' : ' ✗') + t.min + (t.barradaPor && t.barradaPor !== 'nota' ? ' [' + t.barradaPor + ']' : '')).join(', ') : '')
           + (_nota.modo === 'sombra' ? ' [sombra]' : ''));
       }
     } catch (e) { /* nota nunca segura o pipeline */ }
@@ -22122,6 +22122,10 @@ async function dispararProdutoDaLista(asin, codigoCupom, roteamento = 'geral', e
   return _dispararProdutoDaLista(asin, codigoCupom, roteamento, edicao, null);
 }
 
+// Nichos cujo item de lista "nicho + geral" sai so nos grupos do nicho (09/12/2026).
+const LISTA_NICHO_SO_NICHO = String(process.env.LISTA_NICHO_SO_NICHO ?? 'infantil')
+  .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+
 async function _dispararProdutoDaLista(asin, codigoCupom, roteamento = 'geral', edicao = null, ajustes = null) {
   const item = itemVitrine(asin);
   if (!item) return { ok:false, motivo:'produto nao esta mais na vitrine' };
@@ -22250,7 +22254,13 @@ async function _dispararProdutoDaLista(asin, codigoCupom, roteamento = 'geral', 
       oferta.dadosExtraidos.categoria = _nicho;
       oferta.dadosExtraidos.categoriaConfianca = _ne.origem === 'curado' ? 1 : (_ne.confianca || 1);
       _opcoesEnvio.categoriaNicho = _nicho;
-      if (roteamento === 'so_nicho') _opcoesEnvio.somenteNicho = true;
+      // Nicho que sai SO nos grupos do nicho mesmo em lista "nicho + geral"
+      // (09/12/2026, decisao do Davi: infantil de lista tinha 2,1 cliques por
+      // oferta nos gerais contra 4,9 da media). LISTA_NICHO_SO_NICHO (CSV,
+      // padrao "infantil"; vazio desliga). So vale se o nicho tem trilha propria.
+      const _soNichoLista = LISTA_NICHO_SO_NICHO.includes(_nicho) && trilhas().some(t => t.categoria === _nicho);
+      if (roteamento === 'so_nicho' || _soNichoLista) _opcoesEnvio.somenteNicho = true;
+      if (_soNichoLista && roteamento !== 'so_nicho') console.log('[LISTA] ' + asin + ' nicho ' + _nicho + ' — sai so nos grupos do nicho (LISTA_NICHO_SO_NICHO).');
       console.log('[LISTA] ' + asin + ' nicho ' + _nicho + ' (' + _origemNicho + ')');
     }
   }
@@ -23961,7 +23971,7 @@ app.get('/mkt/notas', (req, res) => {
   catch (e) { res.status(500).json({ ok:false, erro:e.message }); }
 });
 // body: { modo:'off'|'sombra'|'ativo', minGeral, minGeralProdutoNicho,
-//         minNichoPadrao, minNicho:{<categoria>: nota|null}, janelaFontesH }
+//         minDescontoGeralSemQueda, minNichoPadrao, minNicho:{<categoria>: nota|null}, janelaFontesH }
 app.post('/mkt/notas/config', (req, res) => {
   try { res.json({ ok:true, config: salvarConfigNotaOferta(req.body || {}) }); }
   catch (e) { res.status(400).json({ ok:false, erro:e.message }); }
