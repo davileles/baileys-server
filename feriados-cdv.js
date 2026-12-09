@@ -10,8 +10,8 @@
 //     fim de semana colado. So conta bloco com 3 dias ou mais.
 //   - Perfil curto (nacional e America do Sul): ida na vespera ou no 1o dia do
 //     bloco; volta no ultimo dia ou no dia seguinte.
-//   - Perfil longo (demais internacionais): ida ate 3 dias antes do bloco;
-//     volta ate 3 dias depois; e ao menos um par com 6+ dias de viagem.
+//   - Demais internacionais (perfil longo) ficam sem selo (decisao do Davi,
+//     09/12/2026): viagem internacional longa de 3-4 dias nao faz sentido.
 //   - So ida nunca encaixa. Ate 3 feriados por mensagem, do mais proximo.
 //
 // Modulo de regra pura: sem dependencias e sem I/O. Datas sempre em ISO
@@ -179,26 +179,19 @@ export function perfilDaEmissao(d, opts) {
 /**
  * Encaixes das datas numa lista de feriados.
  *   idas, voltas — listas ISO; perfil — 'curto' | 'longo'; hoje — ISO opcional.
+ *   So o perfil 'curto' encaixa; 'longo' (demais internacionais) fica sem selo.
  * Devolve ate 3 { id, titulo, inicio, fim, idas, voltas }, do mais proximo.
  */
 export function encaixarFeriados(idas, voltas, perfil, hoje) {
   const h = ehISO(hoje) ? hoje : hojeSP();
   const I = [...new Set((idas || []).filter(ehISO))].sort();
   const V = [...new Set((voltas || []).filter(ehISO))].sort();
+  if (perfil !== 'curto') return [];
   if (!I.length || !V.length) return [];
-  const longo = perfil === 'longo';
   const out = [];
   for (const b of blocosFuturos(h)) {
-    let ci, cv;
-    if (!longo) {
-      ci = I.filter(x => x === somaDias(b.inicio, -1) || x === b.inicio);
-      cv = V.filter(x => x === b.fim || x === somaDias(b.fim, 1));
-    } else {
-      const ii = I.filter(x => x >= somaDias(b.inicio, -3) && x <= b.inicio);
-      const vv = V.filter(x => x >= b.fim && x <= somaDias(b.fim, 3));
-      ci = ii.filter(i => vv.some(v => difDias(i, v) >= 6));
-      cv = vv.filter(v => ii.some(i => difDias(i, v) >= 6));
-    }
+    const ci = I.filter(x => x === somaDias(b.inicio, -1) || x === b.inicio);
+    const cv = V.filter(x => x === b.fim || x === somaDias(b.fim, 1));
     if (ci.length && cv.length) {
       out.push({ id: b.id, titulo: b.titulo, inicio: b.inicio, fim: b.fim, idas: ci, voltas: cv });
       if (out.length >= MAX_ENCAIXES) break;
