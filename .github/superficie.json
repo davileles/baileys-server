@@ -7,6 +7,8 @@
         "function cadastrarCupomConfirmadoNaPagina(",
         "app.get('/mkt/notas'",
         "app.post('/mkt/notas/config'",
+        "app.get('/mkt/meta-nicho'",
+        "app.post('/mkt/meta-nicho/config'",
         "app.delete('/agendamentos/:id'",
         "app.delete('/contas/:id'",
         "app.delete('/cupons/base/:chave'",

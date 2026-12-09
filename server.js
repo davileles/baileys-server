@@ -6090,6 +6090,381 @@ const REENVIO_FONTE_DIAS_NICHO = (() => {
   }
   return out;
 })();
+// ── META MINIMA DO NICHO (09/12/2026, decisao do Davi) ──
+// Em dia fraco o grupo do nicho quase nao recebe oferta (09/12: Bebidas com 2
+// de 35 capturadas ate 15h; o resto caiu no filtro de preco por estar no preco
+// normal). Cada nicho com meta tem um alvo que cresce ao longo do dia (25% ate
+// 11h, 50% ate 14h, 75% ate 17h, 100% ate 19h30, horario de SP). Abaixo do
+// alvo, o servidor libera as melhores ofertas da "reserva" do dia: as que o
+// filtro descartou so por estarem no preco normal (na mediana de 30 dias ou
+// abaixo, nunca acima). Sai so nos grupos do nicho, com o preco relido na vez
+// do envio e sem selo de desconto. Em dia bom (alvo atingido) nada muda.
+// Estado em sessao/meta_nicho.json (so volume, fora do sync). META_NICHO=0
+// desliga tudo (nem guarda nem libera).
+const META_NICHO_ARQ = SESSAO_DIR + '/meta_nicho.json';
+const META_NICHO_DESLIGADA = ['0', 'off', 'false'].includes(String(process.env.META_NICHO ?? '').trim().toLowerCase());
+const META_NICHO_PADRAO = {
+  ativo: true,
+  metas: { bebidas: 12, ferramentas: 12 },
+  marcos: [[11, 0.25], [14, 0.5], [17, 0.75], [19.5, 1]],
+  porRodada: 2,
+  toleranciaAcimaPct: 1,
+  idadeMaxH: 8,
+  repeticaoDias: 3,
+};
+const META_NICHO_JANELA = [8, 21];       // so libera entre 8h e 21h de SP
+const META_NICHO_MAX_TENTATIVAS = 2;    // erro que nao e de preco: tenta ate 2 vezes
+let _metaNicho = { config: {}, reserva: [], liberadas: [] };
+let _metaNichoRodando = false;
+let _metaNichoAvisoAdiada = false;   // log de "rodada adiada" no maximo 1 vez por boot
+
+// ── funcoes puras (sem estado global; testadas fora do repo) ──
+// Hora decimal e data AAAA-MM-DD em Sao Paulo (19h30 = 19.5).
+function metaHoraDecimalSP(d = new Date()) {
+  const partes = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Sao_Paulo',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d);
+  const h = Number(partes.find(x => x.type === 'hour')?.value);
+  const m = Number(partes.find(x => x.type === 'minute')?.value);
+  return (Number.isFinite(h) ? h : 0) + (Number.isFinite(m) ? m : 0) / 60;
+}
+function metaDiaSP(d = new Date()) {
+  return d.toLocaleDateString('sv-SE', { timeZone: 'America/Sao_Paulo' });
+}
+// Alvo do momento: fracao do PROXIMO marco ainda nao passado; depois do
+// ultimo marco vale a fracao do ultimo (100%).
+function metaFracaoAgora(marcos, horaDec) {
+  const lista = Array.isArray(marcos) ? marcos : [];
+  for (const [h, f] of lista) if (horaDec < Number(h)) return Number(f);
+  return lista.length ? Number(lista[lista.length - 1][1]) : 1;
+}
+function metaAlvoAgora(meta, marcos, horaDec) {
+  const m = Number(meta);
+  if (!(m > 0)) return 0;
+  return Math.ceil(m * metaFracaoAgora(marcos, horaDec));
+}
+function metaHoraDoMarco(marcos, horaDec) {
+  const lista = Array.isArray(marcos) ? marcos : [];
+  const prox = lista.find(([h]) => horaDec < Number(h)) || lista[lista.length - 1];
+  if (!prox) return '';
+  const h = Number(prox[0]);
+  return Math.floor(h) + 'h' + String(Math.round((h % 1) * 60)).padStart(2, '0');
+}
+// Elegibilidade pelo filtro e pela rota. Devolve null (entra) ou o motivo.
+//   filtro: retorno do filtroDisparo; rota: rotaDeRoteamento(oferta)
+function metaMotivoForaReserva({ filtro, rota, nicho, toleranciaAcimaPct = 1 } = {}) {
+  if (!filtro) return 'sem filtro';
+  if (filtro.nivel !== 'falsoDesconto' && filtro.nivel !== 'semQuedaReal') return 'nivel ' + (filtro.nivel || '-');
+  if (filtro.quedaAnormal) return 'queda anormal';
+  if (filtro.deSemComprovacao) return '"De" sem comprovacao';
+  if (filtro.porLinhas) return 'vetada pelas linhas de preco';
+  const q = Number(filtro.quedaPct);
+  if (filtro.quedaPct === null || filtro.quedaPct === undefined || !Number.isFinite(q)) return 'sem queda medida';
+  if (q < -Number(toleranciaAcimaPct || 0)) return 'preco acima da mediana';
+  if (!rota || !nicho || rota.categoria !== nicho || !rota.categoriaConfiavel || rota.nichoBarrado) return 'categoria nao confirmada no nicho';
+  return null;
+}
+// Tira o selo de desconto (linha propria logo abaixo do titulo) e a linha em
+// branco seguinte. Mensagem sem selo volta igual.
+function metaTirarSelo(msg) {
+  const linhas = String(msg ?? '').split('\n');
+  const re = /^\s*\*?\s*(?:🔥 OFERTA IMPERD[IÍ]VEL|✅ BOA OFERTA)/;
+  const out = [];
+  for (let i = 0; i < linhas.length; i++) {
+    if (re.test(linhas[i])) {
+      if (i + 1 < linhas.length && linhas[i + 1].trim() === '') i++;
+      continue;
+    }
+    out.push(linhas[i]);
+  }
+  return out.join('\n');
+}
+// Maior queda primeiro; empate, a mais recente.
+function metaOrdenarCandidatas(lista) {
+  return [...(lista || [])].sort((a, b) =>
+    (Number(b.quedaPct) - Number(a.quedaPct)) || (Date.parse(b.guardadaEm || 0) - Date.parse(a.guardadaEm || 0)));
+}
+
+// ── estado ──
+function metaNichoAtiva() {
+  return !META_NICHO_DESLIGADA && metaNichoConfig().ativo !== false;
+}
+function metaNichoConfig() {
+  const c = _metaNicho.config || {};
+  return {
+    ...META_NICHO_PADRAO, ...c,
+    metas: c.metas && typeof c.metas === 'object' ? { ...c.metas } : { ...META_NICHO_PADRAO.metas },
+    marcos: Array.isArray(c.marcos) && c.marcos.length ? c.marcos.map(x => [...x]) : META_NICHO_PADRAO.marcos.map(x => [...x]),
+  };
+}
+function metaNichoLimparVelhos() {
+  const hoje = metaDiaSP();
+  const dia = iso => { const t = Date.parse(iso || ''); return Number.isFinite(t) ? metaDiaSP(new Date(t)) : null; };
+  _metaNicho.reserva = (_metaNicho.reserva || []).filter(e => e && dia(e.guardadaEm) === hoje);
+  _metaNicho.liberadas = (_metaNicho.liberadas || []).filter(e => e && dia(e.em) === hoje);
+}
+function carregarMetaNicho() {
+  try {
+    if (existsSync(META_NICHO_ARQ)) {
+      const j = JSON.parse(readFileSync(META_NICHO_ARQ, 'utf-8')) || {};
+      _metaNicho = {
+        config: j.config && typeof j.config === 'object' ? j.config : {},
+        reserva: Array.isArray(j.reserva) ? j.reserva : [],
+        liberadas: Array.isArray(j.liberadas) ? j.liberadas : [],
+      };
+    }
+    metaNichoLimparVelhos();
+  } catch (e) { console.warn('[META] Falha ao carregar ' + META_NICHO_ARQ + ': ' + e.message); }
+}
+function salvarMetaNicho() {
+  try {
+    if (!existsSync(SESSAO_DIR)) mkdirSync(SESSAO_DIR, { recursive: true });
+    escreverAtomico(META_NICHO_ARQ, JSON.stringify(_metaNicho), 'utf-8');
+  } catch (e) { console.warn('[META] Falha ao gravar ' + META_NICHO_ARQ + ': ' + e.message); }
+}
+carregarMetaNicho();
+
+// ── entrada na reserva (chamada no descarte pelo filtro de preco) ──
+function guardarNaReservaDoNicho(oferta, p, filtro, opcoes = {}) {
+  if (!metaNichoAtiva()) return;
+  const cfg = metaNichoConfig();
+  const nicho = filtro?.nicho;
+  if (!nicho || !(Number(cfg.metas[nicho]) > 0)) return;
+  if (autoEnvioModoOferta() !== 'on' || opcoes.edicao) return;
+  if (oferta?.dadosExtraidos?.precoDeReferencia || oferta?.revisaoDeEdicao) return;
+  const fora = metaMotivoForaReserva({ filtro, rota: rotaDeRoteamento(oferta), nicho,
+    toleranciaAcimaPct: cfg.toleranciaAcimaPct });
+  if (fora) return;
+  const asin = p?.asin || oferta?.dadosExtraidos?.asin;
+  const preco = Number(oferta?.dadosExtraidos?.precoFinal ?? p?.preco);
+  if (!asin || !oferta.mensagemFormatada || !(preco > 0)) return;
+  metaNichoLimparVelhos();
+  oferta.reservaNicho = nicho;
+  const entrada = {
+    nicho, asin: String(asin), quedaPct: Number(filtro.quedaPct), preco,
+    guardadaEm: new Date().toISOString(), tentativas: 0,
+    oferta: JSON.parse(JSON.stringify(oferta)),
+  };
+  const i = _metaNicho.reserva.findIndex(e => e.nicho === nicho && e.asin === entrada.asin);
+  if (i >= 0) {
+    // Repost do mesmo produto: fica a de menor preco; empate, a mais recente.
+    if (Number(_metaNicho.reserva[i].preco) < preco) return;
+    _metaNicho.reserva[i] = entrada;
+  } else {
+    _metaNicho.reserva.push(entrada);
+  }
+  salvarMetaNicho();
+  console.log('[META] #' + oferta.id + ' ' + entrada.asin + ' guardada na reserva do nicho ' + nicho
+    + ' (queda ' + entrada.quedaPct + '%)');
+}
+
+// ── contagem do dia pelo historico duravel de envios ──
+// "Recebidas hoje" = registros de oferta de hoje (SP) com a categoria do nicho
+// e algum grupo de nicho entre os que receberam. As liberacoes desta regra que
+// ainda nao estao no historico (gravacao assincrona) entram na conta.
+function _metaRegistrosDeHoje() {
+  const hoje = metaDiaSP();
+  const out = [];
+  for (const nome of _shardsHistoricoRecentes()) {
+    const regs = _histEnvioCache.get(nome);
+    if (!Array.isArray(regs)) continue;
+    for (const r of regs) {
+      const t = Date.parse(r?.enviadoEm || '');
+      if (Number.isFinite(t) && metaDiaSP(new Date(t)) === hoje) out.push(r);
+    }
+  }
+  return out;
+}
+function metaRecebidasHoje(nicho, regsHoje = _metaRegistrosDeHoje()) {
+  const ids = new Set();
+  for (const r of regsHoje) {
+    if (!String(r.tipoConteudo || '').startsWith('oferta')) continue;
+    if (r.categoria !== nicho) continue;
+    if (!Array.isArray(r.gruposNicho) || !r.gruposNicho.length) continue;
+    ids.add(String(r.id));
+  }
+  for (const l of (_metaNicho.liberadas || [])) {
+    if (l.nicho === nicho && !ids.has(String(l.id))) ids.add(String(l.id));
+  }
+  return ids.size;
+}
+function _metaCandidataOk(e, cfg, regsHoje) {
+  const idade = Date.now() - Date.parse(e.guardadaEm || '');
+  if (!Number.isFinite(idade) || idade > Number(cfg.idadeMaxH) * 3600000) return 'velha';
+  if (regsHoje.some(r => String(r.asin || '') === e.asin)) return 'ja enviado hoje';
+  if ((_metaNicho.liberadas || []).some(l => l.asin === e.asin)) return 'ja liberado hoje';
+  const dias = Number(cfg.repeticaoDias);
+  if (dias > 0 && enviosRecentesDoProduto(e.asin, dias).some(x => Number(e.preco) >= x.preco * 0.99)) {
+    return 'ja enviado em ' + dias + 'd a preco igual ou menor';
+  }
+  return null;
+}
+
+// ── rodada de liberacao (10 em 10 min, 8h–21h) ──
+async function rodadaMetaNicho() {
+  if (_metaNichoRodando) return;
+  if (!metaNichoAtiva() || autoEnvioModoOferta() !== 'on') return;
+  const horaDec = metaHoraDecimalSP();
+  if (horaDec < META_NICHO_JANELA[0] || horaDec >= META_NICHO_JANELA[1]) return;
+  // Sem o shard do mes no cache, "recebidas hoje" viraria 0 e a rodada
+  // liberaria ofertas a mais logo depois de um deploy: adia a rodada.
+  if (!Array.isArray(_histEnvioCache.get(shardHistoricoAtual()))) {
+    if (!_metaNichoAvisoAdiada) {
+      _metaNichoAvisoAdiada = true;
+      console.log('[META] Rodada adiada — historico de envios do mes ainda nao esta em memoria');
+    }
+    return;
+  }
+  _metaNichoRodando = true;
+  try {
+    metaNichoLimparVelhos();
+    const cfg = metaNichoConfig();
+    for (const [nicho, meta] of Object.entries(cfg.metas)) {
+      if (!(Number(meta) > 0)) continue;
+      const alvo = metaAlvoAgora(meta, cfg.marcos, horaDec);
+      let regsHoje = _metaRegistrosDeHoje();
+      let recebidas = metaRecebidasHoje(nicho, regsHoje);
+      if (recebidas >= alvo) continue;
+      let falta = Math.min(alvo - recebidas, Math.max(1, Number(cfg.porRodada) || 1));
+      let mudou = false;
+      // Fora da reserva o que nao pode mais sair (velha, repetida).
+      for (const e of _metaNicho.reserva.filter(x => x.nicho === nicho)) {
+        const mot = _metaCandidataOk(e, cfg, regsHoje);
+        if (mot) {
+          _metaNicho.reserva = _metaNicho.reserva.filter(x => x !== e);
+          mudou = true;
+          console.log('[META] #' + (e.oferta?.id || '?') + ' ' + e.asin + ' fora da reserva — ' + mot);
+        }
+      }
+      const candidatas = metaOrdenarCandidatas(_metaNicho.reserva.filter(x => x.nicho === nicho));
+      for (const e of candidatas) {
+        if (falta <= 0) break;
+        const ok = await liberarDaReservaDoNicho(e, nicho, recebidas, alvo, cfg, horaDec);
+        mudou = true;
+        if (ok) { falta--; recebidas++; regsHoje = _metaRegistrosDeHoje(); }
+      }
+      if (mudou) salvarMetaNicho();
+    }
+  } catch (e) {
+    console.warn('[META] Rodada falhou: ' + e.message);
+  } finally {
+    _metaNichoRodando = false;
+  }
+}
+async function liberarDaReservaDoNicho(e, nicho, recebidas, alvo, cfg, horaDec) {
+  const tirar = () => { _metaNicho.reserva = _metaNicho.reserva.filter(x => x !== e); };
+  const idx = filaPendentes.findIndex(o => String(o?.id) === String(e.oferta?.id));
+  const oferta = idx >= 0 ? filaPendentes[idx] : e.oferta;
+  if (!oferta || !oferta.mensagemFormatada) { tirar(); return false; }
+  const msg = metaTirarSelo(oferta.mensagemFormatada);
+  try {
+    const r = await enviarOfertaParaDestinos(msg, null, oferta,
+      { revalidarPreco: true, categoriaNicho: nicho, somenteNicho: true });
+    oferta.status = 'enviado';
+    oferta.enviadoEm = new Date().toISOString();
+    oferta.gruposEnviados = r.enviados;
+    oferta.liberadaPorMeta = true;
+    oferta.reservaNicho = nicho;
+    oferta.motivoFila = 'liberada pela meta minima do nicho ' + nicho + ' (' + (recebidas + 1) + '/' + alvo + ')';
+    delete oferta.descartadaPorFiltro;
+    // Mesmo objeto da fila quando ainda esta la; senao volta como historico.
+    if (!filaPendentes.includes(oferta)) filaPendentes.unshift(oferta);
+    registrarEnvioHistorico(oferta);
+    salvarFila();
+    tirar();
+    _metaNicho.liberadas.push({ em: oferta.enviadoEm, nicho, id: oferta.id, asin: e.asin,
+      preco: e.preco, quedaPct: e.quedaPct });
+    salvarMetaNicho();
+    console.log('[META] Oferta #' + oferta.id + ' ' + e.asin + ' LIBERADA no nicho ' + nicho + ' — '
+      + (recebidas + 1) + '/' + alvo + ' ate ' + metaHoraDoMarco(cfg.marcos, horaDec)
+      + ' (queda ' + e.quedaPct + '%, R$ ' + Number(e.preco).toFixed(2).replace('.', ',') + ') -> '
+      + (r.enviados?.length || 0) + ' grupo(s)');
+    return true;
+  } catch (err) {
+    if (err.ofertaVencida || err.semGrupoNicho) {
+      tirar();
+      console.log('[META] #' + (oferta.id || '?') + ' ' + e.asin + ' fora da reserva — ' + err.message);
+      return false;
+    }
+    e.tentativas = (Number(e.tentativas) || 0) + 1;
+    if (e.tentativas >= META_NICHO_MAX_TENTATIVAS) tirar();
+    console.warn('[META] #' + (oferta.id || '?') + ' ' + e.asin + ' falhou ao liberar (' + err.message + ')'
+      + (e.tentativas >= META_NICHO_MAX_TENTATIVAS ? ' — fora da reserva apos ' + e.tentativas + ' tentativas' : ' — tenta na proxima rodada'));
+    return false;
+  }
+}
+setTimeout(() => {
+  rodadaMetaNicho().catch(() => {});
+  setInterval(() => { rodadaMetaNicho().catch(() => {}); }, 10 * 60000);
+}, 5 * 60000);
+
+// ── rotas: estado e config (sem deploy para calibrar) ──
+function estadoMetaNicho() {
+  metaNichoLimparVelhos();
+  const cfg = metaNichoConfig();
+  const horaDec = metaHoraDecimalSP();
+  const regsHoje = _metaRegistrosDeHoje();
+  return {
+    ativo: metaNichoAtiva(),
+    desligadaPorEnv: META_NICHO_DESLIGADA,
+    config: cfg,
+    agora: { horaSP: Math.round(horaDec * 100) / 100,
+      janela: horaDec >= META_NICHO_JANELA[0] && horaDec < META_NICHO_JANELA[1] },
+    nichos: Object.entries(cfg.metas).map(([nicho, meta]) => ({
+      nicho, meta: Number(meta),
+      alvoAgora: metaAlvoAgora(meta, cfg.marcos, horaDec),
+      recebidasHoje: metaRecebidasHoje(nicho, regsHoje),
+      reserva: metaOrdenarCandidatas(_metaNicho.reserva.filter(e => e.nicho === nicho)).map(e => ({
+        id: e.oferta?.id ?? null, asin: e.asin,
+        titulo: String(e.oferta?.dadosExtraidos?.titulo || '').slice(0, 120) || null,
+        preco: e.preco, quedaPct: e.quedaPct, guardadaEm: e.guardadaEm })),
+      liberadasHoje: _metaNicho.liberadas.filter(l => l.nicho === nicho),
+    })),
+  };
+}
+function salvarConfigMetaNicho(body = {}) {
+  const atual = metaNichoConfig();
+  const novo = { ...(_metaNicho.config || {}) };
+  const num = (v, nome, min, max, inteiro = false) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < min || n > max || (inteiro && !Number.isInteger(n))) {
+      throw new Error(nome + ' invalido (' + min + '–' + max + ')');
+    }
+    return n;
+  };
+  if (body.ativo !== undefined) novo.ativo = !!body.ativo;
+  if (body.metas !== undefined) {
+    if (!body.metas || typeof body.metas !== 'object' || Array.isArray(body.metas)) throw new Error('metas deve ser objeto {nicho: meta}');
+    const metas = { ...atual.metas };
+    for (const [k, v] of Object.entries(body.metas)) {
+      const chave = String(k).trim().toLowerCase();
+      if (!chave) continue;
+      if (v === null) { delete metas[chave]; continue; }
+      metas[chave] = num(v, 'meta de ' + chave, 0, 60, true);
+    }
+    novo.metas = metas;
+  }
+  if (body.marcos !== undefined) {
+    if (!Array.isArray(body.marcos) || !body.marcos.length) throw new Error('marcos deve ser lista [[hora, fracao], ...]');
+    const marcos = body.marcos.map((m, i) => {
+      if (!Array.isArray(m) || m.length !== 2) throw new Error('marco ' + (i + 1) + ' deve ser [hora, fracao]');
+      return [num(m[0], 'hora do marco', 8, 21), num(m[1], 'fracao do marco', 0, 1)];
+    });
+    for (let i = 1; i < marcos.length; i++) {
+      if (!(marcos[i][0] > marcos[i - 1][0]) || marcos[i][1] < marcos[i - 1][1]) {
+        throw new Error('marcos devem estar em ordem crescente de hora e fracao');
+      }
+    }
+    novo.marcos = marcos;
+  }
+  if (body.porRodada !== undefined) novo.porRodada = num(body.porRodada, 'porRodada', 1, 5, true);
+  if (body.toleranciaAcimaPct !== undefined) novo.toleranciaAcimaPct = num(body.toleranciaAcimaPct, 'toleranciaAcimaPct', 0, 10);
+  if (body.idadeMaxH !== undefined) novo.idadeMaxH = num(body.idadeMaxH, 'idadeMaxH', 1, 24);
+  if (body.repeticaoDias !== undefined) novo.repeticaoDias = num(body.repeticaoDias, 'repeticaoDias', 0, 30, true);
+  _metaNicho.config = novo;
+  salvarMetaNicho();
+  return metaNichoConfig();
+}
+
 const REPETIDA_GRUPO_MIN = process.env.REPETIDA_GRUPO_MIN !== undefined
   ? Number(process.env.REPETIDA_GRUPO_MIN) : 30;
 const _envioRecenteGrupo = new Map();   // chave|jid -> ts
@@ -10716,6 +11091,11 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
       const _vezes = contarDescarteFiltro(p.asin);
       console.log('[FILTRO] Oferta #' + oferta.id + ' ' + (p.asin || '?') + ' DESCARTADA'
         + (_vezes > 1 ? ' (repeticao: ' + _vezes + ' vezes em 24 h)' : '') + ' — ' + oferta.motivoFila);
+      // Meta minima do nicho (09/12/2026): oferta no preco normal do nicho fica
+      // na reserva do dia; a rodada de 10 min libera se o nicho estiver abaixo
+      // do alvo. Nunca derruba o pipeline.
+      try { guardarNaReservaDoNicho(oferta, p, _filtro, opcoes); }
+      catch (e) { console.warn('[META] #' + oferta.id + ' reserva falhou: ' + e.message); }
       continue;
     }
     // ── SEM CARD NO AUTO-ENVIO (03/12/2026, decisao do Davi) ──
@@ -23981,6 +24361,19 @@ app.get('/mkt/notas', (req, res) => {
 //         minDescontoGeralSemQueda, minNichoPadrao, minNicho:{<categoria>: nota|null}, janelaFontesH }
 app.post('/mkt/notas/config', (req, res) => {
   try { res.json({ ok:true, config: salvarConfigNotaOferta(req.body || {}) }); }
+  catch (e) { res.status(400).json({ ok:false, erro:e.message }); }
+});
+// ── META MINIMA DO NICHO (09/12/2026) ──
+// Estado do dia por nicho (meta, alvo do momento, recebidas, reserva, liberadas).
+app.get('/mkt/meta-nicho', (req, res) => {
+  try { res.json({ ok:true, ...estadoMetaNicho() }); }
+  catch (e) { res.status(500).json({ ok:false, erro:e.message }); }
+});
+// body: { ativo, metas:{<nicho>: 0..60|null}, marcos:[[hora, fracao]...], porRodada,
+//         toleranciaAcimaPct, idadeMaxH, repeticaoDias } — so os campos enviados mudam.
+app.post('/mkt/meta-nicho/config', (req, res) => {
+  if (!ehAdminRaiz(req)) return res.status(403).json({ ok:false, erro:'somente o administrador autenticado' });
+  try { res.json({ ok:true, config: salvarConfigMetaNicho(req.body || {}) }); }
   catch (e) { res.status(400).json({ ok:false, erro:e.message }); }
 });
 // GET /mkt/notas/cruzar?dias=3 — nota da oferta x classe das linhas de preco
