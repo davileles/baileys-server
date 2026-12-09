@@ -6074,10 +6074,14 @@ const REENVIO_FONTE_DIAS = process.env.REENVIO_FONTE_DIAS !== undefined
 // Janela propria por nicho (06/12/2026, aprovado pelo Davi): em 05/12, 13 das
 // 22 ofertas barradas por repeticao eram bebidas. Env no formato
 // "bebidas:7,infantil:10" (nicho:dias, pares invalidos ignorados); sem a env,
-// {bebidas:7}; env vazia = sem excecao por nicho. 0 dias = sem trava no nicho.
+// {bebidas:3, infantil:3, ferramentas:3}; env vazia = sem excecao por nicho.
+// 0 dias = sem trava no nicho. 09/12/2026, decisao do Davi: 3 dias nos tres
+// nichos com grupo proprio, gerais seguem em REENVIO_FONTE_DIAS (15); em 09/12,
+// 9 das 22 ofertas de bebidas descartadas no dia foram por repeticao na janela
+// de 7 dias.
 const REENVIO_FONTE_DIAS_NICHO = (() => {
   const bruto = process.env.REENVIO_FONTE_DIAS_NICHO;
-  if (bruto === undefined) return { bebidas: 7 };
+  if (bruto === undefined) return { bebidas: 3, infantil: 3, ferramentas: 3 };
   const out = {};
   for (const par of String(bruto).split(',')) {
     const [k, v] = par.split(':').map(s => (s || '').trim());
@@ -10773,7 +10777,8 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
     // igual ou menor (tolerancia de 1%) e descartada sem card. Edicao de post e
     // aprovacao manual nao passam por aqui. REENVIO_FONTE_DIAS=0 desliga.
     // Janela por nicho (06/12/2026, aprovado pelo Davi): o nicho do produto
-    // (_filtro.nicho) usa REENVIO_FONTE_DIAS_NICHO (bebidas 7d) se existir;
+    // (_filtro.nicho) usa REENVIO_FONTE_DIAS_NICHO (bebidas, infantil e
+    // ferramentas 3d desde 09/12/2026) se existir;
     // 0 no nicho = sem trava para aquela oferta.
     if (_elegivelAuto && !opcoes.edicao && REENVIO_FONTE_DIAS > 0 && p.asin) {
       try {
