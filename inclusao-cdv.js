@@ -331,6 +331,8 @@ function registrar(conv, evento, detalhe) {
   E().historico.push({ em: new Date().toISOString(), telefone: conv.telefone, conta: conv.conta || null, evento, detalhe: detalhe || null });
 }
 
+// Fila pausada (conta caiu/grupo suspenso): sem posição, para não prometer andamento.
+const TEXTO_FILA_PAUSADA = 'Seu pedido de inclusão já está registrado. No momento as inclusões estão em pausa para uma verificação dos grupos. A equipe já foi avisada e eu te aviso aqui quando terminar.';
 async function tratar(apelido, sock, msg, jid, texto, gatilho) {
   const e = E();
   let conv = e.conversas[jid];
@@ -338,7 +340,8 @@ async function tratar(apelido, sock, msg, jid, texto, gatilho) {
     const pos = e.fila.findIndex(f => f.jid === jid);
     if (pos >= 0 || (e.atual && e.atual.jid === jid)) {
       registrarRecebidaCdv(apelido, msg, jid, conv.telefone, conv.nome || conv.pushName);
-      await responder(conv, 'Seu pedido já está na fila de inclusão' + (pos >= 0 ? ' (posição ' + (pos + 1) + ')' : ', e estou te adicionando agora') + '. Te aviso aqui quando terminar.');
+      await responder(conv, e.pausado && pos >= 0 ? TEXTO_FILA_PAUSADA
+        : 'Seu pedido já está na fila de inclusão' + (pos >= 0 ? ' (posição ' + (pos + 1) + ')' : ', e estou te adicionando agora') + '. Te aviso aqui quando terminar.');
       return;
     }
   }
@@ -370,7 +373,8 @@ async function tratar(apelido, sock, msg, jid, texto, gatilho) {
     else if (conv.etapa === 'na_fila') {
       if (Date.now() - (conv.ultimaRespostaEm || 0) > 30 * MS_MIN) {
         const pos = e.fila.findIndex(f => f.jid === conv.jid);
-        await responder(conv, pos >= 0 ? 'Seu pedido está na fila de inclusão (posição ' + (pos + 1) + '). Adicionamos com calma, um grupo de cada vez, para proteger os grupos. Te aviso aqui quando terminar.'
+        await responder(conv, e.pausado && pos >= 0 ? TEXTO_FILA_PAUSADA
+          : pos >= 0 ? 'Seu pedido está na fila de inclusão (posição ' + (pos + 1) + '). Adicionamos com calma, um grupo de cada vez, para proteger os grupos. Te aviso aqui quando terminar.'
           : 'Estou te adicionando nos grupos agora, um de cada vez. Te aviso aqui quando terminar.');
       }
     } else if (conv.etapa === 'boas_vindas') {
@@ -671,8 +675,11 @@ async function enfileirar(conv, ufs) {
   conv.etapa = 'na_fila';
   registrar(conv, 'na_fila', grupos.map(g => g.nome).join(', '));
   const pos = e.fila.length;
-  await responder(conv, 'Combinado! Seu pedido entrou na fila de inclusão' + (pos > 1 ? ' (posição ' + pos + ')' : '') + '.\n\n'
-    + 'Para proteger os grupos, adicionamos com calma, um grupo de cada vez (das 9h às 21h), então pode levar um tempo. Te aviso aqui quando terminar.'
+  await responder(conv, (e.pausado
+    ? 'Combinado! Seu pedido de inclusão está registrado.\n\n'
+      + 'No momento as inclusões estão em pausa para uma verificação dos grupos. A equipe já foi avisada e eu te aviso aqui quando terminar.'
+    : 'Combinado! Seu pedido entrou na fila de inclusão' + (pos > 1 ? ' (posição ' + pos + ')' : '') + '.\n\n'
+      + 'Para proteger os grupos, adicionamos com calma, um grupo de cada vez (das 9h às 21h), então pode levar um tempo. Te aviso aqui quando terminar.')
     + (nota ? '\n\n' + nota : ''));
   gravar();
   setTimeout(() => ciclo().catch(() => {}), 5000);
@@ -972,6 +979,7 @@ async function ciclo() {
   try {
     const e = E();
     try { await processarBoasVindas(); } catch (err) { console.warn('[INCLUSAO] Boas-vindas: ' + err.message); }
+    try { await lembrarPausa(); } catch (err) { console.warn('[INCLUSAO] Lembrete de pausa: ' + err.message); }
     if (e.atual) { await acompanhar(); return; }
     if (!e.config.ativo || e.pausado || !e.fila.length) return;
     const h = horaSP();
@@ -1000,6 +1008,41 @@ async function ciclo() {
   finally { _rodando = false; }
 }
 
+// 'AAAA-MM-DD' (SP) → 'DD/MM'
+function ddmmSP(ms) { const d = diaSP(ms); return d.slice(8, 10) + '/' + d.slice(5, 7); }
+
+function textoLembretePausa(pausado, fila) {
+  const emMs = Date.parse(pausado.em);
+  const desde = Number.isNaN(emMs) ? '' : ' desde ' + ddmmSP(emMs);
+  const n = fila.length;
+  const linhas = fila.slice(0, 10).map(f => {
+    const c = Date.parse(f.criadoEm);
+    return '• +' + f.telefone + (f.nome ? ' (' + f.nome + ')' : '') + (Number.isNaN(c) ? '' : ' — na fila desde ' + ddmmSP(c));
+  });
+  if (n > 10) linhas.push('… e mais ' + (n - 10));
+  return '*Inclusão nos grupos segue PAUSADA* 🚨\n\n'
+    + 'Pausada' + desde + (pausado.motivo ? ' (' + pausado.motivo + ')' : '') + '. ' + (n === 1 ? '1 pessoa' : n + ' pessoas') + ' esperando na fila:\n'
+    + linhas.join('\n')
+    + '\n\nQuem espera há mais de 3 dias sem mandar mensagem precisa escrever de novo para o Tico antes de ser incluído.'
+    + '\n\nPara retomar: POST /cdv/inclusao/retomar.';
+}
+
+// Fila pausada com gente esperando: relembra o operador 1×/dia (9h–21h SP),
+// a partir do dia seguinte ao alerta de pausa.
+async function lembrarPausa() {
+  const e = E();
+  if (!e.pausado || !e.fila.length) return;
+  const h = horaSP();
+  if (h < 9 || h >= 21) return;
+  const dia = diaSP();
+  if (e.pausado.lembradoDia === dia) return;
+  const emMs = Date.parse(e.pausado.em);
+  if (!Number.isNaN(emMs) && diaSP(emMs) === dia) return;
+  e.pausado.lembradoDia = dia;
+  gravar();
+  await avisarOperador(textoLembretePausa(e.pausado, e.fila));
+}
+
 async function acompanhar() {
   const e = E();
   const a = e.atual;
@@ -1022,7 +1065,7 @@ async function acompanhar() {
     await avisarOperador('*Inclusão nos grupos PAUSADA* 🚨\n\n' + (suspenso ? 'Um grupo apareceu suspenso' : 'A conta caiu') + ' durante a inclusão de +' + a.telefone
       + (a.nome ? ' (' + a.nome + ')' : '') + '.\n' + (j.erro ? 'Erro: ' + j.erro + '\n' : '')
       + falhas.map(f => '• ' + f.nome + ': ' + (f.detalhe || f.estado)).join('\n')
-      + '\n\nNinguém mais é incluído até retomar (POST /cdv/inclusao/retomar ou na tela de gestão).');
+      + '\n\nNinguém mais é incluído até retomar (POST /cdv/inclusao/retomar). Enquanto houver gente na fila, relembro aqui uma vez por dia.');
   }
   const conv = e.conversas[a.jid] || { jid: a.jid, conta: a.conta, telefone: a.telefone };
   conv.etapa = 'fim';
