@@ -8,7 +8,9 @@
 //
 //   - Bloco de folga: feriado + ponte (terca -> segunda, quinta -> sexta) +
 //     fim de semana colado. So conta bloco com 3 dias ou mais.
-//   - Perfil curto (nacional e America do Sul): ida na vespera ou no 1o dia do
+//   - Perfil curto (nacional e America do Sul: as DUAS pontas no Brasil ou na
+//     America do Sul; uma ponta fora, ex.: Buenos Aires - Madrid, = longo,
+//     10/12/2026): ida na vespera ou no 1o dia do
 //     bloco; volta no ultimo dia ou no dia seguinte.
 //   - Demais internacionais (perfil longo) ficam sem selo (decisao do Davi,
 //     09/12/2026): viagem internacional longa de 3-4 dias nao faz sentido.
@@ -158,21 +160,28 @@ export function ehAmericaDoSul(nome, codigo) {
 
 /**
  * 'curto' (nacional e America do Sul) ou 'longo' (demais internacionais).
- * Sem tipoVoo, usa opts.ehBrasil(codigo, nome) — quem chama injeta o
- * localizador de aeroportos brasileiros (no servidor, ufDoLocal de
- * estados-cdv.js; mesma regra de "domestico" das copias por estado). Na
- * duvida, 'longo'.
+ * Nacional e America do Sul: as DUAS pontas no Brasil ou na America do Sul;
+ * uma ponta fora (ex.: Buenos Aires - Madrid) = longo (10/12/2026).
+ * opts.ehBrasil(codigo, nome) — quem chama injeta o localizador de
+ * aeroportos brasileiros (no servidor, ufDoLocal de estados-cdv.js; mesma
+ * regra de "domestico" das copias por estado). Sem ele, uma ponta
+ * sul-americana so conta como curto se a outra tambem for. Na duvida, 'longo'.
  */
 export function perfilDaEmissao(d, opts) {
   const x = d || {};
   const tipo = normalizarNome(x.tipoVoo || x.tipo);
-  const sulAmericano = ehAmericaDoSul(x.origem, x.origemCodigo) || ehAmericaDoSul(x.destino, x.destinoCodigo);
   if (tipo === 'nacional' || tipo === 'domestico') return 'curto';
-  if (tipo === 'internacional') return sulAmericano ? 'curto' : 'longo';
   const ehBrasil = opts && typeof opts.ehBrasil === 'function' ? opts.ehBrasil : null;
-  if (ehBrasil && ehBrasil(x.origemCodigo, x.origem) && ehBrasil(x.destinoCodigo, x.destino)) return 'curto';
-  if (sulAmericano) return 'curto';
-  return 'longo';
+  const sulO = ehAmericaDoSul(x.origem, x.origemCodigo);
+  const sulD = ehAmericaDoSul(x.destino, x.destinoCodigo);
+  const brO = ehBrasil ? !!ehBrasil(x.origemCodigo, x.origem) : false;
+  const brD = ehBrasil ? !!ehBrasil(x.destinoCodigo, x.destino) : false;
+  if (!sulO && !sulD) {
+    // Nenhuma ponta sul-americana fora do Brasil: curto so se as duas forem Brasil.
+    return (ehBrasil && brO && brD && tipo !== 'internacional') ? 'curto' : 'longo';
+  }
+  // Uma ponta na America do Sul: a outra tambem precisa ser regional.
+  return ((sulO || brO) && (sulD || brD)) ? 'curto' : 'longo';
 }
 
 // ── Encaixe ──────────────────────────────────────────────────────────────────

@@ -259,7 +259,9 @@
         "remocaoSoTico: true",
         "app.get('/memoria'",
         "function _gravarShardsMembros(",
-        "function retirarCupomNaoCitado("
+        "function retirarCupomNaoCitado(",
+        "function inserirNaFilaEnvio(",
+        "function temSeloFeriado("
       ]
     },
     "radar-awin.js": {

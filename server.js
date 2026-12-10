@@ -168,7 +168,7 @@ import {
 } from './config-cdv.js';
 import { UFS, planejarCopiasEstado, rotaDoTitulo, ufDoLocal } from './estados-cdv.js';
 // Selo de feriado nas mensagens de emissao (regra pura; espelho em gestor-cdv/feriados-cdv.js).
-import { encaixesDaEmissao, inserirBlocoFeriados, tituloComMinimo } from './feriados-cdv.js';
+import { encaixesDaEmissao, inserirBlocoFeriados, tituloComMinimo, MARCADOR_BLOCO_FERIADO } from './feriados-cdv.js';
 
 // ── AGENDA DE WORKFLOWS DO GITHUB ACTIONS ────────────────────────────────────
 // O cron do Actions degradou na conta (de 15 disparos/dia para 2-5, em horarios
@@ -1662,9 +1662,9 @@ function requeueAprovadas(motivo = 'após restart') {
   console.log('[FILA] Reenfileirando ' + aprovadas.length + ' oferta(s) aprovada(s) ' + motivo + '...');
   for (const o of aprovadas) {
     if (!o.mensagemFinal) o.mensagemFinal = o.mensagemFormatada;
-    filaEnvio.push({ ofertaId: o.id, mensagem: o.mensagemFinal,
-                     destino: GRUPOS[GRUPO_DESTINO_PASSAGENS],
-                     dados: o.dadosExtraidos || null });
+    inserirNaFilaEnvio({ ofertaId: o.id, mensagem: o.mensagemFinal,
+                         destino: GRUPOS[GRUPO_DESTINO_PASSAGENS],
+                         dados: o.dadosExtraidos || null });
     console.log('[FILA] Reenfileirada oferta #' + o.id);
   }
   try { salvarFila(); } catch(_) {}
@@ -1685,6 +1685,34 @@ const TZ_SP              = 'America/Sao_Paulo';
 
 const filaEnvio = [];
 let workerRodando = false;
+
+// Prioridade de feriado (decisao do Davi, 10/12/2026): emissao cuja mensagem
+// tem o bloco de feriado entra na frente de tudo que nao tem selo. Fica atras
+// so do "bloco de cabeca" (item em envio, "Disparar agora" e outras de
+// feriado, FIFO entre elas). Intervalo de 9 min e janela 8h-21h seguem valendo.
+function temSeloFeriado(mensagem) {
+  return String(mensagem || '').indexOf(MARCADOR_BLOCO_FERIADO) !== -1;
+}
+function tamanhoCabecaFilaEnvio() {
+  let i = 0;
+  while (i < filaEnvio.length && (filaEnvio[i]._enviando || filaEnvio[i]._agora || filaEnvio[i].feriado)) i++;
+  return i;
+}
+// Insere o item na fila respeitando a prioridade; devolve o indice em que entrou.
+function inserirNaFilaEnvio(item) {
+  if (temSeloFeriado(item.mensagem)) {
+    item.feriado = true;
+    const idx = tamanhoCabecaFilaEnvio();
+    filaEnvio.splice(idx, 0, item);
+    return idx;
+  }
+  filaEnvio.push(item);
+  return filaEnvio.length - 1;
+}
+// Mesmo calculo de inserirNaFilaEnvio, sem inserir (previsao de horario).
+function posicaoDeEntradaNaFila(mensagem) {
+  return temSeloFeriado(mensagem) ? tamanhoCabecaFilaEnvio() : filaEnvio.length;
+}
 
 function horaSP() {
   return parseInt(new Intl.DateTimeFormat('pt-BR', { timeZone: TZ_SP, hour: 'numeric', hour12: false }).format(new Date()), 10);
@@ -3446,7 +3474,6 @@ setTimeout(() => {
 
 function enfileirarEnvio(ofertaId, mensagem, grupoAlvo, dados, opts) {
   const destino = grupoAlvo || GRUPOS[GRUPO_DESTINO_PASSAGENS];
-  const posicao = filaEnvio.length;
   // dados: snapshot de dadosExtraidos usado como fallback no registro de passagem
   // quando a oferta já saiu de filaPendentes (agendamentos de mais de 24h).
   // opts.fonte: 'alerta' (padrao) | 'emissao' — vai para passagens.json e define
@@ -3457,13 +3484,14 @@ function enfileirarEnvio(ofertaId, mensagem, grupoAlvo, dados, opts) {
   // opts.captura: 'coleta' quando a oferta nasceu da varredura seats.aero
   //   injetada em /injetar. Guardado aqui para o registro em passagens.json
   //   funcionar mesmo quando a oferta ja saiu de filaPendentes.
-  filaEnvio.push({ ofertaId, mensagem, destino, dados: dados || null,
-                   fonte: o.fonte || null,
-                   captura: o.captura || null,
-                   registrar: o.registrar === false ? false : true });
+  const item = { ofertaId, mensagem, destino, dados: dados || null,
+                 fonte: o.fonte || null,
+                 captura: o.captura || null,
+                 registrar: o.registrar === false ? false : true };
+  const idx = inserirNaFilaEnvio(item);
   // Trava de repetida: a partir daqui um alerta igual nao entra de novo.
   if (destino === grupoEmissaoCdv()) registrarEmissaoRecente(ofertaId, dados, false);
-  console.log('[FILA] Oferta #' + ofertaId + ' enfileirada na posição ' + (posicao + 1));
+  console.log('[FILA] Oferta #' + ofertaId + ' enfileirada na posição ' + (idx + 1) + (item.feriado ? ' (prioridade: feriado)' : ''));
   workerFila().catch(e => {
     console.error('[FILA] Worker encerrou com erro:', e.message);
     workerRodando = false;
@@ -18989,6 +19017,8 @@ app.get('/fila-envio', (req, res) => {
       enviando:        !!item._enviando,
       // true = marcado para "Disparar agora" (fura o intervalo de 9 min).
       agora:           !!item._agora,
+      // true = mensagem com selo de feriado (prioridade na fila).
+      feriado:         !!item.feriado,
     };
   });
   const espera = msAteJanela();
@@ -19013,6 +19043,8 @@ app.get('/fila-envio', (req, res) => {
 // a nova ordem vale ja para o proximo disparo.
 // Obs.: a fila vive em memoria; apos restart o requeue segue a ordem de
 // filaPendentes e a prioridade manual se perde.
+// A ordem manual vence a prioridade de feriado (10/12/2026); depois de restart
+// o requeue recoloca as de feriado na frente.
 app.post('/fila-envio/ordem', (req, res) => {
   const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : null;
   if (!ids) return res.status(400).json({ ok: false, erro: 'Envie { ids: [...] }' });
@@ -20376,7 +20408,7 @@ app.post('/painel/aprovar/:id', async (req, res) => {
     return;
   }
 
-  const info = calcularPosicaoFila(filaEnvio.length);
+  const info = calcularPosicaoFila(posicaoDeEntradaNaFila(mensagem));
   oferta.status = 'aprovado'; oferta.mensagemFinal = mensagem; salvarFila();
   enfileirarEnvio(oferta.id, mensagem, GRUPOS[GRUPO_DESTINO_PASSAGENS], deFinal);
   res.json({ ok:true, posicao:info.posicao, tempoMin:info.tempoMin, horario:info.horario });
@@ -20900,7 +20932,7 @@ app.post('/enviar', async (req, res) => {
         return m[1] + ' ' + comprimirSequencia(nums);
       })
       .join('\n');
-    const info = calcularPosicaoFila(filaEnvio.length);
+    const info = calcularPosicaoFila(posicaoDeEntradaNaFila(mensagemComprimida));
     // Id unico por item: com o literal 'manual' duas emissoes na fila colidiam e
     // DELETE /fila-envio/manual removia sempre a primeira.
     // registrar:false — o gerador ja grava passagens.json no retorno deste POST.
