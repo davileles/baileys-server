@@ -1024,7 +1024,7 @@ function textoLembretePausa(pausado, fila) {
     + 'Pausada' + desde + (pausado.motivo ? ' (' + pausado.motivo + ')' : '') + '. ' + (n === 1 ? '1 pessoa' : n + ' pessoas') + ' esperando na fila:\n'
     + linhas.join('\n')
     + '\n\nQuem espera há mais de 3 dias sem mandar mensagem precisa escrever de novo para o Tico antes de ser incluído.'
-    + '\n\nPara retomar: POST /cdv/inclusao/retomar.';
+    + '\n\nPara retomar: Gestão CDV → ⚙️ Configurações → Inclusão nos grupos → Retomar fila.';
 }
 
 // Fila pausada com gente esperando: relembra o operador 1×/dia (9h–21h SP),
@@ -1065,7 +1065,7 @@ async function acompanhar() {
     await avisarOperador('*Inclusão nos grupos PAUSADA* 🚨\n\n' + (suspenso ? 'Um grupo apareceu suspenso' : 'A conta caiu') + ' durante a inclusão de +' + a.telefone
       + (a.nome ? ' (' + a.nome + ')' : '') + '.\n' + (j.erro ? 'Erro: ' + j.erro + '\n' : '')
       + falhas.map(f => '• ' + f.nome + ': ' + (f.detalhe || f.estado)).join('\n')
-      + '\n\nNinguém mais é incluído até retomar (POST /cdv/inclusao/retomar). Enquanto houver gente na fila, relembro aqui uma vez por dia.');
+      + '\n\nNinguém mais é incluído até retomar (Gestão CDV → ⚙️ Configurações → Inclusão nos grupos). Enquanto houver gente na fila, relembro aqui uma vez por dia.');
   }
   const conv = e.conversas[a.jid] || { jid: a.jid, conta: a.conta, telefone: a.telefone };
   conv.etapa = 'fim';
