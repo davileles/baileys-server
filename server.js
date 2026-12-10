@@ -4050,7 +4050,6 @@ function formatarMensagemPaganteCDV(d) {
   var cab    = d.tipoVoo === 'nacional' ? '' : ' em ' + rotuloCabine(d.cabine);
   var msg = '';
   msg += '*'+d.origem+' - '+d.destino+cab+(valor ? ' por '+valor : '')+'*'+n+n;
-  msg += rodape+n+n;
   msg += '💵 *TARIFA PAGANTE* — emissão em dinheiro direto no site da companhia, sem uso de pontos ou milhas.'+n+n;
   msg += '✈️ *DATAS DE IDA*'+n+formatarDatas(d.datasIda)+n+n;
   msg += '🛬 *DATAS DE VOLTA*'+n+formatarDatas(d.datasVolta)+n+n;
@@ -4077,7 +4076,6 @@ function formatarMensagemCDV(d) {
   if (ehPagante(d)) return formatarMensagemPaganteCDV(d);
   var n = '\n';
   var rodape = '`Dica de emissão encontrada por @davileles - Clube do Viajante`';
-  var balcao = '`Compre essa passagem no Balcão com um dos membros do Clube clicando aqui: https://ir.clubedoviajante.com.br/balcao`';
   var cpm = PROGRAMAS_CPM[programaCanonico(d.programa)] || 0;
   // Título usa SEMPRE o MENOR valor entre os trechos. d.pontos pode vir como
   // um número só ("458600"), com separador ("102.000") ou com os dois trechos
@@ -4089,14 +4087,16 @@ function formatarMensagemCDV(d) {
   var num = pontosNums.length ? Math.min.apply(null, pontosNums) : 0;
   var valR = cpm > 0 ? Math.round((num/1000)*cpm) : 0;
   var valStr = valR > 0 ? 'R$ '+valR.toLocaleString('pt-BR') : '-';
+  // 10/12/2026 (decisao do Davi): o rodape saiu de baixo do titulo (fica so no
+  // fim) e as duas frases do Balcao viraram uma linha; sem valor calculado, a
+  // frase sai sem o trecho do preco. Espelho: gestor-cdv gerarMensagemEmissao.
+  var balcao = '🤝 *Não tem milhas?* Compre essa passagem com um dos membros do Balcão de Milhas CDV' + (valR > 0 ? ' por aproximadamente *'+valStr+' o trecho* + taxa de embarque' : '') + ': https://ir.clubedoviajante.com.br/balcao';
   var encaixes = encaixesFeriadoCDV(d);
   var link = linkPrograma(d.programa, 'alerta', buscaDaEmissao(d, encaixes));
   var trecho = d.tipoVoo === 'internacional' ? ' o trecho em '+rotuloCabine(d.cabine) : '';
   var pts = num > 0 ? num.toLocaleString('pt-BR') : (d.pontos||'-');
   var msg = '';
   msg += '*'+d.origem+' - '+d.destino+' por '+pts+' pontos OU '+valStr+trecho+'*'+n+n;
-  msg += rodape+n+n;
-  msg += 'Você pode comprar essa passagem no Balcão de Milhas CDV por aproximadamente '+valStr+' o trecho + taxa de embarque.'+n+n;
   msg += balcao+n+n;
   msg += '✈️ *DATAS DE IDA*'+n+formatarDatas(d.datasIda)+n+n;
   msg += '🛬 *DATAS DE VOLTA*'+n+formatarDatas(d.datasVolta)+n+n;
@@ -12400,7 +12400,9 @@ async function processarMensagem(msg, ctx = CTX_PRINCIPAL) {
       texto.includes('Faca parte do Balcao clicando aqui') ||
       texto.includes('Faça parte do Balcão clicando aqui') ||
       texto.includes('no Balcao com um dos membros do Clube') ||
-      texto.includes('no Balcão com um dos membros do Clube')
+      texto.includes('no Balcão com um dos membros do Clube') ||
+      texto.includes('membros do Balcao de Milhas CDV') ||
+      texto.includes('membros do Balcão de Milhas CDV')
     )) { return; }
 
     // Radar de marketplace: sai antes do buffer de agrupamento, que e do
