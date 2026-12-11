@@ -1596,6 +1596,7 @@ function linhaAutoResumo() {
   const e = estadoAuto();
   if (!e || !e.ligada) return '';
   if (e.disjuntor) return '\n\n🛑 <b>Extensão desligada</b> — ' + esc(e.disjuntor.motivo) + ' (/autoinserir)';
+  if (e.verificacao) return '\n\n⏸️ <b>Extensão em pausa</b> — o ML pediu verificação (captcha); ' + e.naFila.length + ' na fila, volta sozinha quando resolver';
   return '\n\n🧩 Extensão: ' + e.naFila.length + ' na fila · hoje ' + e.feitasHoje + '/' + e.tetoDia
     + (e.extensaoPresente ? '' : ' · <b>Chrome sem contato</b>')
     + (e.naFila.length && e.proximaEm ? ' · próxima visita ~' + e.proximaHora : '');
@@ -1617,6 +1618,11 @@ async function mostrarAuto(chatId, msgId) {
     ? '🛑 <b>Inserção automática DESLIGADA</b>\nMotivo: ' + esc(e.disjuntor.motivo)
       + (e.disjuntor.codigo ? ' (' + esc(e.disjuntor.codigo) + ')' : '')
       + '\nDesde: ' + esc(horaCurta(e.disjuntor.em) || e.disjuntor.em)
+    // 11/12/2026: captcha do ML = pausa com fila guardada, volta sozinha.
+    : e.verificacao
+    ? '⏸️ <b>Inserção em pausa — o ML pediu verificação (captcha)</b>\nDesde: ' + esc(horaCurta(e.verificacao.em) || '?')
+      + '\nResolva em mercadolivre.com.br/cupons no Chrome da extensão. A fila fica guardada e a inserção volta sozinha'
+      + (e.verificacao.proximoTesteEm > Date.now() ? ' (próximo teste ~' + esc(horaCurta(e.verificacao.proximoTesteEm) || '?') + ')' : '') + '.'
     : '🧩 <b>Inserção pela extensão ativa</b>' + (e.folgaHoje ? ' — hoje é dia de folga' : ''));
   partes.push('Hoje: <b>' + e.feitasHoje + '</b> (trava ' + e.tetoDia + ') · agrupa ' + (e.agruparMin ?? 10) + ' min e insere a fila inteira · janela ' + e.janela[0] + 'h–' + e.janela[1] + 'h'
     + (e.dentroDaJanela ? '' : ' (fora agora)'));

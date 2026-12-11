@@ -561,6 +561,7 @@
         "export function proximoLoteInsercaoMl",
         "export async function registrarResultadoInsercaoMl",
         "export async function finalizarVisitaInsercaoMl",
+        "export function retomarInsercaoMlAposVerificacao",
         "export function tokenExtensaoMlOk"
       ]
     },

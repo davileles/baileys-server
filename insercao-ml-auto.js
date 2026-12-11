@@ -18,6 +18,8 @@
 //   - disjuntor: erro de conta, pagina mudada, login caido ou respostas
 //     estranhas desligam tudo, devolvem a fila ao /inserir e avisam. So volta
 //     pelo /autoinserir (estado persistido: redeploy nao religa)
+//   - captcha do ML (11/12/2026): NAO abre o disjuntor — pausa a insercao com
+//     a fila guardada, avisa uma vez e volta sozinha quando o ML responder
 //   - visita sem atividade por 7 min volta para a fila (a extensao retoma)
 //   - extensao ausente: cupom parado alem do limite volta ao /inserir
 //
@@ -126,8 +128,20 @@ const VEREDITOS = new Set(['inserido', 'ja_tinha', 'esgotado', 'vencido', 'inexi
 
 // 07/11/2026: tela de verificacao (captcha) no input-code tem o mesmo 403 da
 // restricao de conta. A extensao 2.12.0+ separa as duas (veredito
-// 'verificacao'); o disjuntor abre do mesmo jeito, mas o aviso diz o que fazer.
+// 'verificacao').
+// 11/12/2026: captcha deixou de abrir o disjuntor. O ML mandou a aba de cupons
+// para /captcha/wall, a extensao nao achou o botao e devolveu 'pagina_mudou';
+// no 2o tropeco o disjuntor abriu como "pagina mudou", a fila foi para o
+// /inserir e nada voltou sozinho depois de o operador resolver. Agora
+// 'verificacao' (ou 'pagina_mudou'/'erro'/'problema' com a URL da tela de
+// verificacao na mensagem) PAUSA: fila guardada, um aviso, teste a cada 15 min
+// (60 min depois de 4 testes) e volta sozinha quando o ML responde um cupom.
+// MOTIVO_VERIFICACAO segue so para migrar disjuntor antigo no boot.
 const MOTIVO_VERIFICACAO = 'o ML pediu verificação (captcha) no Chrome da extensão — não é bloqueio da conta';
+const RE_TELA_VERIFICACAO = /\/captcha\/wall|\/gz\/account-verification|abuse-captcha|suspicious-traffic/i;
+const VERIF_TESTE_MS = 15 * 60000;
+const VERIF_TESTE_LONGO_MS = 60 * 60000;
+const VERIF_TESTES_CURTOS = 4;
 const INDISPONIVEL = 'indisponivel';       // o ML disse que o cupom nao esta disponivel PARA ESTA CONTA
 // 01/10/2026: "INVALID_5: O cupom não está disponível" (HTTP 200) chegou como
 // "problema" e abriu o disjuntor como se fosse restricao da conta. Resposta
@@ -182,6 +196,7 @@ let estado = {
   folgaAvisadaEm: null,
   ausenteAvisadaEm: null,
   disjuntor: null,      // { em, motivo, codigo } — enquanto existir, nada roda
+  verificacao: null,  // { em, codigo, testes, proximoTesteEm } — ML pediu captcha: pausa, fila guardada, volta sozinha
   ultimo403: null,      // { em, codigo } — ultimo 403 «Error!» tratado como passageiro
   pausaAte: 0,          // pausa curta depois de um 403 passageiro
   resumo: [],           // desfechos da visita atual, para o card do Telegram
@@ -222,6 +237,7 @@ function carregar() {
     if (!estado.entrouEm || typeof estado.entrouEm !== 'object') estado.entrouEm = {};
     if (!estado.reverificar || typeof estado.reverificar !== 'object') estado.reverificar = {};
     if (!estado.reverificadoEm || typeof estado.reverificadoEm !== 'object') estado.reverificadoEm = {};
+    if (!estado.verificacao || typeof estado.verificacao !== 'object') estado.verificacao = null;
   } catch (e) { console.warn('[CUPONS-ML-AUTO] Estado ilegivel, comecando do zero:', e.message); }
 }
 function salvar() {
@@ -352,6 +368,7 @@ async function enviarResumo(cabecalho) {
 async function abrirDisjuntor(motivo, codigo, orientacao) {
   if (estado.disjuntor) return;
   estado.disjuntor = { em: new Date().toISOString(), motivo, codigo: codigo || null };
+  estado.verificacao = null;   // 11/12/2026: o disjuntor manda
   salvar();
   const devolvidos = devolverFilaAoManual();
   salvar();
@@ -364,6 +381,52 @@ async function abrirDisjuntor(motivo, codigo, orientacao) {
   await enviarResumo('🧩 Inserção pela extensão — o que saiu antes do desligamento');
   try { await dep.avisarTelegram(texto); } catch (e) {}
   try { await dep.avisarOperador(texto); } catch (e) {}
+}
+
+// 11/12/2026 — captcha = PAUSA, nao disjuntor. A fila fica guardada (nada vai
+// para o /inserir), o operador recebe um aviso so, e a insercao testa de novo
+// sozinha: a proxima visita entregue e o teste; so uma resposta real do ML
+// sobre um cupom tira da pausa.
+async function pausarPorVerificacao(codigo) {
+  if (estado.disjuntor) return;
+  if (!estado.verificacao) {
+    estado.verificacao = { em: Date.now(), codigo: codigo || null, testes: 0, proximoTesteEm: Date.now() + VERIF_TESTE_MS };
+    salvar();
+    console.warn('[CUPONS-ML-AUTO] ML pediu verificacao (captcha)' + (codigo ? ' em ' + codigo : '') + ' — insercao em PAUSA, fila guardada; volta sozinha quando resolver');
+    const texto = '⏸️ Inserção de cupons no ML em pausa — o ML pediu verificação (captcha)\n\n'
+      + (codigo ? 'Cupom: ' + codigo + '\n' : '')
+      + 'Não é bloqueio da conta e a página não mudou. No Chrome da extensão, abra mercadolivre.com.br/cupons e resolva a verificação.\n\n'
+      + 'A fila fica guardada (' + naFila().length + ' cupom(ns)) e a inserção volta sozinha quando a verificação for resolvida — ela testa de novo a cada 15 min. Não precisa religar.';
+    try { await dep.avisarTelegram(texto); } catch (e) {}
+    try { await dep.avisarOperador(texto); } catch (e) {}
+    return;
+  }
+  estado.verificacao.testes = (estado.verificacao.testes || 0) + 1;
+  estado.verificacao.proximoTesteEm = Date.now() + (estado.verificacao.testes < VERIF_TESTES_CURTOS ? VERIF_TESTE_MS : VERIF_TESTE_LONGO_MS);
+  salvar();
+  console.warn('[CUPONS-ML-AUTO] Verificacao do ML ainda pendente (teste ' + estado.verificacao.testes + ') — proximo teste ~' + hhmm(estado.verificacao.proximoTesteEm));
+}
+async function liberarVerificacao(como) {
+  if (!estado.verificacao) return;
+  const em = estado.verificacao.em || Date.now();
+  estado.verificacao = null;
+  salvar();
+  console.log('[CUPONS-ML-AUTO] Verificacao do ML resolvida (' + como + ') — insercao retomada');
+  try { await dep.avisarTelegram('▶️ Verificação do ML resolvida — inserção de cupons retomada sozinha (ficou em pausa ' + Math.max(1, Math.round((Date.now() - em) / 60000)) + ' min).'); } catch (e) {}
+}
+/**
+ * A leitura de paginas do ML voltou (server.js, aoLiberar): testa a insercao
+ * na hora. Nao limpa a pausa — a proxima visita e o teste.
+ */
+export function retomarInsercaoMlAposVerificacao() {
+  if (!dep || !estado.verificacao) return false;
+  const agora = Date.now();
+  estado.verificacao.proximoTesteEm = agora;
+  if ((estado.proximaVisitaEm || 0) > agora && !((estado.pausaAte || 0) > agora)) estado.proximaVisitaEm = 0;
+  for (const r of naFila()) estado.liberaEm[r.chave] = Math.min(estado.liberaEm[r.chave] || Infinity, agora);
+  salvar();
+  console.log('[CUPONS-ML-AUTO] Leitura de paginas do ML voltou — insercao em pausa por verificacao sera testada na proxima consulta da extensao');
+  return true;
 }
 
 /**
@@ -406,6 +469,16 @@ async function vigiar() {
     console.warn('[CUPONS-ML-AUTO] Visita ' + estado.visita.id + ' parada ha mais de ' + (VISITA_EXPIRA_MS / 60000) + ' min; lote devolvido a fila.');
     estado.visita = null;
     sortearProximaVisita(agora);
+  }
+
+  // 11/12/2026: pausa por captcha esquecida — um lembrete depois de 3 h.
+  if (estado.verificacao && agora - (estado.verificacao.em || agora) > 3 * 60 * 60000 && !estado.verificacao.lembradoEm) {
+    estado.verificacao.lembradoEm = agora;
+    salvar();
+    try {
+      await dep.avisarTelegram('⏸️ A inserção de cupons no ML segue em pausa há mais de 3 h esperando a verificação (captcha) — ' + naFila().length
+        + ' cupom(ns) na fila. Resolva em mercadolivre.com.br/cupons no Chrome da extensão, ou use o /inserir.');
+    } catch (e) {}
   }
 
   // Extensao fora do ar com cupom esperando alem do limite: o operador insere
@@ -482,6 +555,10 @@ function _proximoLoteInsercaoMl({ espiar = false } = {}) {
   const base = { ok: true, lote: [], visitaId: null, seletores: seletores(), tempos: TEMPOS, agora, modo: MODO_EXTENSAO };
   if (!LIGADA) { salvar(); return { ...base, ok: false, motivo: 'desligada', aguardar: 30 * 60000 }; }
   if (estado.disjuntor) { salvar(); return { ...base, ok: false, motivo: 'disjuntor', disjuntor: estado.disjuntor, aguardar: 30 * 60000 }; }
+  if (estado.verificacao && agora < (estado.verificacao.proximoTesteEm || 0)) {
+    salvar();
+    return { ...base, motivo: 'verificacao', verificacao: { desde: estado.verificacao.em, proximoTesteEm: estado.verificacao.proximoTesteEm }, aguardar: estado.verificacao.proximoTesteEm - agora };
+  }
   virarDia();
 
   if (estado.folgaHoje) {
@@ -544,6 +621,8 @@ function _proximoLoteInsercaoMl({ espiar = false } = {}) {
   for (const r of lote) if (marcar(r, { insercaoMl: VISITA })) chaves.push(r.chave);
   const reverificar = rever.map(r => r.chave);
   estado.visita = { id, chaves, reverificar, iniciadaEm: agora, ativoEm: agora };
+  // Em pausa por captcha, a visita entregue e o teste: o proximo so depois.
+  if (estado.verificacao) estado.verificacao.proximoTesteEm = agora + VERIF_TESTE_MS;
   salvar();
   console.log('[CUPONS-ML-AUTO] Visita ' + id + ' entregue a extensao: ' + lote.map(r => r.codigo).join(', ')
     + (rever.length ? ' | reverificar: ' + rever.map(r => r.codigo).join(', ') : ''));
@@ -569,6 +648,8 @@ export async function registrarResultadoInsercaoMl({ visitaId, chave, veredito, 
   const codigo = String(reg.codigo || '').toUpperCase();
   const msg = String(mensagem || '').slice(0, 160);
   const st = Number(status) || 0;
+  // 11/12/2026: tela de verificacao do ML chegando como seletor ausente/erro.
+  if (['pagina_mudou', 'erro', 'problema'].includes(veredito) && RE_TELA_VERIFICACAO.test(String(mensagem || ''))) veredito = 'verificacao';
   // Recusa especifica do ML sobre o cupom, mesmo que a extensao a tenha lido
   // como "problema": nao e restricao da conta (403/"Tivemos um problema").
   if (veredito === 'problema' && st !== 403) {
@@ -589,7 +670,7 @@ export async function registrarResultadoInsercaoMl({ visitaId, chave, veredito, 
   if (veredito === 'verificacao') {
     marcar(reg, { insercaoMl: FILA });
     salvar();
-    await abrirDisjuntor(MOTIVO_VERIFICACAO, codigo, 'Abra mercadolivre.com.br/cupons no Chrome da extensão, resolva a verificação e religue com /autoinserir. Pode inserir à mão normalmente.');
+    await pausarPorVerificacao(codigo);
     return { ok: true };
   }
   if (veredito === 'sem_login') {
@@ -634,6 +715,7 @@ export async function registrarResultadoInsercaoMl({ visitaId, chave, veredito, 
   estado.falhas = 0;
   estado.paginaMudouSeguidos = 0;
   estado.paginaMudouCodigos = [];
+  if (estado.verificacao && veredito !== 'problema') await liberarVerificacao('o ML voltou a responder');
 
   if (veredito === 'inserido' || veredito === 'ja_tinha') {
     estado.canalOkEm = Date.now(); estado.invalidosSeguidos = 0; estado.problemasSeguidos = 0;
@@ -715,6 +797,8 @@ async function registrarReverificacao(reg, { veredito, rc, status, mensagem, ven
   const codigo = String(reg.codigo || '').toUpperCase();
   const msg = String(mensagem || '').slice(0, 160);
   const st = Number(status) || 0;
+  // 11/12/2026: tela de verificacao do ML chegando como seletor ausente/erro.
+  if (['pagina_mudou', 'erro', 'problema'].includes(veredito) && RE_TELA_VERIFICACAO.test(String(mensagem || ''))) veredito = 'verificacao';
   if (veredito === 'problema' && st !== 403) {
     const lido = String(rc || '') + ' ' + msg;
     if (/\bINVALID_1\b/.test(lido)) veredito = 'inexistente';
@@ -729,7 +813,7 @@ async function registrarReverificacao(reg, { veredito, rc, status, mensagem, ven
   }
   if (veredito === 'verificacao') {
     salvar();
-    await abrirDisjuntor(MOTIVO_VERIFICACAO, codigo, 'Abra mercadolivre.com.br/cupons no Chrome da extensão, resolva a verificação e religue com /autoinserir. Pode inserir à mão normalmente.');
+    await pausarPorVerificacao(codigo);
     return { ok: true };
   }
   if (veredito === 'sem_login') {
@@ -753,6 +837,7 @@ async function registrarReverificacao(reg, { veredito, rc, status, mensagem, ven
   estado.paginaMudouSeguidos = 0;
   estado.paginaMudouCodigos = [];
   tentar();
+  if (estado.verificacao && veredito !== 'problema') await liberarVerificacao('o ML voltou a responder');
 
   if (veredito === 'inserido' || veredito === 'ja_tinha') {
     estado.canalOkEm = Date.now(); estado.invalidosSeguidos = 0; estado.problemasSeguidos = 0;
@@ -897,6 +982,7 @@ export function estadoInsercaoMlAuto() {
     ligada: LIGADA,
     extensaoConfigurada: extensaoMlConfigurada(),
     disjuntor: estado.disjuntor,
+    verificacao: estado.verificacao || null,
     feitasHoje: estado.feitasHoje,
     tetoDia: estado.tetoHoje,
     tetoFaixa: TETO_DIA,
@@ -923,6 +1009,7 @@ export async function religarInsercaoMlAuto() {
   estado.disjuntor = null; estado.falhas = 0; estado.invalidosSeguidos = 0; estado.problemasSeguidos = 0; estado.paginaMudouSeguidos = 0; estado.paginaMudouCodigos = [];
   estado.folgaHoje = false;   // religar a mao vale mais que o sorteio
   estado.proximaVisitaEm = 0; estado.pausaAte = 0;
+  estado.verificacao = null;
   salvar();
   // Religar a mao = inserir ja: o que estava no /inserir sai na proxima consulta.
   for (const r of naFila()) estado.liberaEm[r.chave] = Math.min(estado.liberaEm[r.chave] || Infinity, Date.now());
@@ -977,6 +1064,18 @@ export function iniciarInsercaoMlAuto(deps) {
     estado.disjuntor = null; estado.falhas = 0; estado.invalidosSeguidos = 0; estado.problemasSeguidos = 0; estado.paginaMudouSeguidos = 0; estado.paginaMudouCodigos = [];
     estado.pausaAte = Math.max(Date.now(), em + PAUSA_403_MS);
     estado.proximaVisitaEm = estado.pausaAte;
+    reabertoNoBoot = true;
+    salvar();
+  }
+  // 11/12/2026: disjuntor antigo por captcha (inclusive o que chegou como
+  // "pagina mudou" com a URL /captcha/wall) vira pausa por verificacao: a
+  // fila volta a ser guardada e a proxima consulta da extensao ja e o teste.
+  if (estado.disjuntor && (RE_TELA_VERIFICACAO.test(String(estado.disjuntor.motivo || '')) || estado.disjuntor.motivo === MOTIVO_VERIFICACAO)) {
+    console.log('[CUPONS-ML-AUTO] Disjuntor de ' + estado.disjuntor.em + ' fechado no boot: foi captcha do ML (' + String(estado.disjuntor.motivo).slice(0, 120)
+      + ') — agora e pausa por verificacao, testada na proxima consulta da extensao.');
+    estado.verificacao = { em: Date.parse(estado.disjuntor.em) || Date.now(), codigo: estado.disjuntor.codigo || null, testes: 0, proximoTesteEm: Date.now() };
+    estado.disjuntor = null; estado.falhas = 0; estado.invalidosSeguidos = 0; estado.problemasSeguidos = 0; estado.paginaMudouSeguidos = 0; estado.paginaMudouCodigos = [];
+    estado.proximaVisitaEm = 0;
     reabertoNoBoot = true;
     salvar();
   }

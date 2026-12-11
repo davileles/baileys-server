@@ -179,7 +179,7 @@ import { iniciarAgendaActions, estadoAgenda, dispararAgora, agendaAtiva } from '
 import { iniciarInsercaoMlAuto, enfileirarInsercaoMl, estadoInsercaoMlAuto,
          religarInsercaoMlAuto, pausarInsercaoMlAuto, tokenExtensaoMlOk, extensaoMlConfigurada,
          proximoLoteInsercaoMl, registrarResultadoInsercaoMl, finalizarVisitaInsercaoMl,
-         marcarAusentesLeituraMl } from './insercao-ml-auto.js';
+         marcarAusentesLeituraMl, retomarInsercaoMlAposVerificacao } from './insercao-ml-auto.js';
 // E-mails de alerta do seats.aero (lidos por um Apps Script no Gmail) viram
 // mensagem no grupo "Alertas Seats.aero". Detalhes no cabecalho do modulo.
 import { processarEmailsSeats, estadoSeatsAlertas, segredoSeatsOk, seatsAlertasConfigurado,
@@ -818,6 +818,8 @@ configurarAvisosPaginasMl({
       + 'Enquanto isso, as ofertas do ML seguem pela API oficial.' }),
   aoLiberar: () => {
     try { retomarBuscaMlAposVerificacao(); } catch (e) { console.error('[AVISOS] Falha ao retomar busca no ML:', e.message); }
+    // 11/12/2026: insercao de cupons em pausa por captcha testa na hora.
+    try { retomarInsercaoMlAposVerificacao(); } catch (e) { console.error('[CUPONS-ML-AUTO] Falha ao retomar apos verificacao:', e.message); }
     return registrarAlerta({ nivel: 'info', origem: 'ml', chave: 'ml:verificacao-pagina-ok', soRegistrar: true,
       titulo: 'Leitura de páginas do ML voltou', corpo: 'A página de produto voltou a abrir pela extensão; leitura retomada.' });
   },
