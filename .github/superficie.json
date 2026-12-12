@@ -20,6 +20,8 @@
         "app.delete('/vitrine/:asin'",
         "app.get('/'",
         "app.get('/agendamentos'",
+        "app.get('/mensagens-recorrentes'",
+        "function agendarMensagensRecorrentes(",
         "app.get('/alertas/travas'",
         "app.get('/awin/cupons/estado'",
         "app.get('/awin/estado'",
@@ -624,6 +626,15 @@
         "export function aplicarFeriados(",
         "export function feriadoDaData(",
         "export function perfilDaEmissao("
+      ]
+    },
+    "mensagens-recorrentes.js": {
+      "minLinhas": 80,
+      "obrigatorio": [
+        "export const SERIES_RECORRENTES",
+        "export function proximaOcorrencia(",
+        "export function mensagemDaOcorrencia(",
+        "export function idDaOcorrencia("
       ]
     }
   }

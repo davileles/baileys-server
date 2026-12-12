@@ -169,6 +169,7 @@ import {
 import { UFS, planejarCopiasEstado, rotaDoTitulo, ufDoLocal } from './estados-cdv.js';
 // Selo de feriado nas mensagens de emissao (regra pura; espelho em gestor-cdv/feriados-cdv.js).
 import { encaixesDaEmissao, inserirBlocoFeriados, tituloComMinimo, MARCADOR_BLOCO_FERIADO } from './feriados-cdv.js';
+import { SERIES_RECORRENTES, proximaOcorrencia, idDaOcorrencia } from './mensagens-recorrentes.js';
 
 // ── AGENDA DE WORKFLOWS DO GITHUB ACTIONS ────────────────────────────────────
 // O cron do Actions degradou na conta (de 15 disparos/dia para 2-5, em horarios
@@ -3612,6 +3613,17 @@ setInterval(() => {
   const agora = Date.now();
   const prontos = agendamentos.filter(a => a.status === 'aguardando' && a.dispararEm <= agora);
   for (const ag of prontos) {
+    // Mensagem recorrente (convite semanal nos grupos CDV) com mais de 2 h de
+    // atraso nao sai: depois de o servico ficar fora, um "conta pra gente"
+    // fora de hora pareceria engano. Agendamento comum segue a regra antiga
+    // (sai atrasado mesmo).
+    if (ag.tipo === 'recorrente' && agora - ag.dispararEm > RECORRENTE_ATRASO_MAX_MS) {
+      ag.status = 'cancelado';
+      ag.motivo = 'atrasado';
+      salvarAgendamentos();
+      console.log('[RECORRENTE] ' + ag.id + ' cancelado: ' + Math.round((agora - ag.dispararEm) / 60000) + ' min de atraso.');
+      continue;
+    }
     ag.status = 'despachado';
     salvarAgendamentos();
     // Agendamento multi-grupo: a lista de destinos e lida AGORA, na hora do
@@ -3641,6 +3653,43 @@ setInterval(() => {
     console.log('[AGEND] Disparando agendamento #'+ag.id+' para grupo '+ag.grupo);
   }
 }, 30 * 1000);
+
+// ── MENSAGENS RECORRENTES (grupos CDV) ──────────────────────────────────────
+// Series semanais definidas em mensagens-recorrentes.js. O worker so cria o
+// agendamento da proxima ocorrencia (janela de 48 h) com id deterministico
+// rec-<serie>-<AAAA-MM-DD>; quem envia e o loop de agendamentos acima. Id ja
+// presente em qualquer status (inclusive cancelado pelo painel) nao e recriado,
+// entao cancelar no painel pula aquela semana.
+const RECORRENTE_ATRASO_MAX_MS = 2 * 60 * 60 * 1000;
+const RECORRENTE_JANELA_MS     = 48 * 60 * 60 * 1000;
+
+function agendarMensagensRecorrentes() {
+  const agora = Date.now();
+  let criados = 0;
+  for (const serie of SERIES_RECORRENTES) {
+    if (!serie.ativo) continue;
+    const oc = proximaOcorrencia(serie, agora);
+    if (!oc || oc.dispararEm - agora > RECORRENTE_JANELA_MS) continue;
+    const id = idDaOcorrencia(serie, oc.data);
+    if (agendamentos.some(a => a.id === id)) continue;
+    // dispararEm em ms, como os demais agendamentos (o loop compara com Date.now()).
+    agendamentos.push({ id, grupo: serie.grupo, mensagem: oc.mensagem, dispararEm: oc.dispararEm,
+                        status: 'aguardando', direto: true, criadoEm: new Date().toISOString(),
+                        tipo: 'recorrente', serie: serie.id });
+    criados++;
+    console.log('[RECORRENTE] Agendado ' + id + ' (mensagem ' + oc.indice + ') para ' + serie.grupo + '.');
+  }
+  if (criados) salvarAgendamentos();
+}
+
+setInterval(() => {
+  try { agendarMensagensRecorrentes(); }
+  catch (e) { console.warn('[RECORRENTE] Falhou ao agendar:', e.message); }
+}, 10 * 60 * 1000);
+setTimeout(() => {
+  try { agendarMensagensRecorrentes(); }
+  catch (e) { console.warn('[RECORRENTE] Falhou ao agendar:', e.message); }
+}, 60 * 1000).unref?.();
 
 // ── Limpeza automática da fila (a cada 15 min) — nível do módulo ────────────
 setInterval(() => {
@@ -20476,13 +20525,36 @@ app.get('/agendamentos', (req, res) => {
 });
 
 app.delete('/agendamentos/:id', (req, res) => {
-  const id = parseInt(req.params.id);
+  // Id numerico (agendamentos do painel) ou texto (rec-<serie>-<data> das
+  // mensagens recorrentes).
+  const bruto = String(req.params.id);
+  const id = /^\d+$/.test(bruto) ? parseInt(bruto) : bruto;
   const idx = agendamentos.findIndex(a => a.id === id);
   if (idx === -1) return res.status(404).json({ ok:false, erro:'Agendamento não encontrado.' });
   agendamentos[idx].status = 'cancelado';
   delete agendamentos[idx].anexo;
   salvarAgendamentos();
   res.json({ ok:true });
+});
+
+// Leitura das mensagens recorrentes: cada serie, a proxima ocorrencia, qual
+// texto sai e o status do agendamento dela (se o worker ja o criou).
+app.get('/mensagens-recorrentes', (req, res) => {
+  const agora = Date.now();
+  const series = SERIES_RECORRENTES.map(s => {
+    const oc = proximaOcorrencia(s, agora);
+    const idOc = oc ? idDaOcorrencia(s, oc.data) : null;
+    const ag = idOc ? agendamentos.find(a => a.id === idOc) : null;
+    return {
+      id: s.id, grupo: s.grupo, diaSemana: s.diaSemana, hora: s.hora, inicio: s.inicio,
+      ativo: !!s.ativo, direto: !!s.direto, mensagens: s.mensagens,
+      proxima: oc ? { data: oc.data, dispararEm: oc.dispararEm,
+                      dispararEmISO: new Date(oc.dispararEm).toISOString(),
+                      indice: oc.indice, mensagem: oc.mensagem,
+                      agendamentoId: idOc, status: ag ? ag.status : null } : null,
+    };
+  });
+  res.json({ ok:true, series });
 });
 
 // ── APAGAR MENSAGEM ENVIADA (painel TSP: Publicar > Enviadas) ───────────────
