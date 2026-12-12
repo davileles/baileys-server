@@ -1408,29 +1408,34 @@ function ehConteudoTsp(tipo) {
 
 function limparFila() {
   const agora = Date.now();
-  const LIMITE_PENDENTE = 18 * 60 * 60 * 1000; // pendentes somem 18h após a captura
+  const LIMITE_PENDENTE = 18 * 60 * 60 * 1000; // pendente de passagem (CDV) some 18h após a captura ou na virada do dia em SP, o que vier primeiro
   const LIMITE_CUPOM_TSP = 12 * 60 * 60 * 1000; // cupons expiram rápido
   const LIMITE_PROCESSADAS_MS = 24 * 60 * 60 * 1000;
   const LIMITE_PROCESSADAS = 20;
 
   // 1. Remove ofertas expiradas, sempre contando a partir de item.timestamp
   //    (momento em que a captura foi registrada na fila):
-  //    - pendente: 18h — se não foi aprovada nesse prazo, sai sozinha
+  //    - pendente de passagem (CDV): 18h após a captura OU na virada do dia em
+  //      America/Sao_Paulo (-03:00 fixo), o que vier primeiro (pedido do Davi,
+  //      12/12/2026); a varredura de 15 min aplica isso em até 15 min após a
+  //      meia-noite
   //    - pendente do tipo cupom_tsp: 12h, pois perde validade antes
   //    - já processada (aprovado/agendado/enviado/rejeitado): 24h, só histórico
+  const diaSP = t => new Date(t - 3 * 3600 * 1000).toISOString().slice(0, 10);
+  const hojeSP = diaSP(agora);
   for (let i = filaPendentes.length - 1; i >= 0; i--) {
     const item = filaPendentes[i];
     const ts = new Date(item.timestamp).getTime();
     if (!ts || isNaN(ts)) continue;
 
-    let limite;
+    let limite, viradaDia = false;
     if (item.status !== 'pendente') limite = LIMITE_PROCESSADAS_MS;
     else if (item.tipoConteudo === 'cupom_tsp') limite = LIMITE_CUPOM_TSP;
     // Oferta de produto envelhece igual cupom: preco muda e estoque acaba.
     else if (TIPOS_OFERTA_MARKETPLACE.has(item.tipoConteudo)) limite = LIMITE_CUPOM_TSP;
-    else limite = LIMITE_PENDENTE;
+    else { limite = LIMITE_PENDENTE; viradaDia = !ehConteudoTsp(item.tipoConteudo); }
 
-    if (agora - ts > limite) filaPendentes.splice(i, 1);
+    if (agora - ts > limite || (viradaDia && diaSP(ts) < hojeSP)) filaPendentes.splice(i, 1);
   }
 
   // 2. Garante no máximo 20 processadas (remove as mais antigas).
@@ -1630,8 +1635,9 @@ function reformatarCupomsTSPPendentes() {
 // A chamada de boot fica LOGO APÓS a definição de LINKS_TSP/formatarCupomTSP:
 // a função é hoisted, mas LINKS_TSP é `const` e estaria em TDZ aqui.
 
-// Varredura periódica (15 min): garante que a expiração de 18h aconteça mesmo
-// sem ninguém abrir o painel ou aprovar/rejeitar nada.
+// Varredura periódica (15 min): garante que a expiração de 18h e a da virada do
+// dia em SP (pendentes de passagem) aconteçam mesmo sem ninguém abrir o painel
+// ou aprovar/rejeitar nada.
 setInterval(() => {
   const antes = filaPendentes.length;
   salvarFila();
