@@ -3231,7 +3231,10 @@ async function workerFila() {
       const de = ofertaEnviada?.dadosExtraidos || item.dados || {};
       // Trava de repetida: marca que saiu (e cobre a oferta aprovada antes de
       // um restart, que volta para a fila sem passar por enfileirarEnvio).
-      if (item.destino === grupoEmissaoCdv()) registrarEmissaoRecente(item.ofertaId, de, true);
+      if (item.destino === grupoEmissaoCdv()) {
+        registrarEmissaoRecente(item.ofertaId, de, true);
+        descartarCardsIguaisAEnviada(item.ofertaId, de);
+      }
       if (item.registrar !== false && de.origem && de.destino && de.programa && !ehPagante(de) && ofertaEnviada?.tipoConteudo !== 'cupom_tsp') {
         registrarPassagemProxy({
           origem:      de.origem,
@@ -3296,9 +3299,10 @@ async function workerFila() {
 // 07/10/2026 isso era 11,5% do que saia.
 //
 // Regra (decidida em 07/10/2026): alerta novo com a MESMA rota (cidade, nao
-// aeroporto), programa, cabine e tipo (so ida / ida e volta) de uma emissao
-// que esta na fila de envio ou saiu nas ultimas 12 h, com pontos dentro de
-// ±2%, nao entra na fila: vira descarte "emissão repetida" (GET /cdv/descartes).
+// aeroporto), programa e cabine de uma emissao que esta na fila de envio ou
+// saiu nas ultimas 24 h, com pontos dentro de ±2%, nao entra na fila: vira
+// descarte "emissão repetida" (GET /cdv/descartes).
+// (13/12/2026: janela de 12 h para 24 h, e só ida / ida e volta deixou de contar)
 // Mais barata que isso sai normalmente — preco melhor e noticia nova.
 // O registro e feito em enfileirarEnvio e no envio, entao vale para auto-envio,
 // aprovacao manual, agendamento e aba Emissao do gestor. Aprovacao manual
@@ -3307,7 +3311,7 @@ async function workerFila() {
 // EMISSAO_REPETIDA_HORAS muda a janela; 0 desliga.
 const EMISSAO_REPETIDA_JANELA_MS = (() => {
   const h = Number(process.env.EMISSAO_REPETIDA_HORAS);
-  return (process.env.EMISSAO_REPETIDA_HORAS !== undefined && Number.isFinite(h) && h >= 0 ? h : 12) * 3600000;
+  return (process.env.EMISSAO_REPETIDA_HORAS !== undefined && Number.isFinite(h) && h >= 0 ? h : 24) * 3600000;
 })();
 const EMISSAO_REPETIDA_TOL = 0.02;
 const EMISSOES_RECENTES_PATH = SESSAO_DIR + '/emissoes_recentes.json';
@@ -3348,8 +3352,7 @@ function chaveEmissaoRepetida(d) {
   const programa = normalizarCidade(d.programa);
   if (!origem || !destino || !programa) return null;
   const cabine = normalizarCidade(d.cabine || 'Economica');
-  const volta = String(d.datasVolta || '').trim();
-  return [origem, destino, programa, cabine, (volta && volta !== '-') ? 'ida-volta' : 'ida'].join('|');
+  return [origem, destino, programa, cabine].join('|');
 }
 
 // Anota a emissao como "na fila" (enviada=false) ou "saiu" (enviada=true).
@@ -3358,7 +3361,7 @@ function registrarEmissaoRecente(ofertaId, dados, enviada) {
   try {
     if (!EMISSAO_REPETIDA_JANELA_MS) return;
     const chave = chaveEmissaoRepetida(dados);
-    const pontos = Number(dados && dados.pontos) || 0;
+    const pontos = pontosDaEmissao(dados);
     if (!chave || pontos <= 0) return;
     const id = String(ofertaId);
     const agora = Date.now();
@@ -3378,7 +3381,7 @@ function emissaoRepetida(dados) {
   try {
     if (!EMISSAO_REPETIDA_JANELA_MS) return null;
     const chave = chaveEmissaoRepetida(dados);
-    const pontos = Number(dados && dados.pontos) || 0;
+    const pontos = pontosDaEmissao(dados);
     if (!chave || pontos <= 0) return null;
     const agora = Date.now();
     const naFila = new Set(filaEnvio.map(i => String(i.ofertaId)));
@@ -3472,6 +3475,39 @@ function colapsarCardsRepetidos() {
       + ' cópia(s) descartada(s), ' + mantidas.length + ' emissão(ões) mantida(s).');
   }
   return { descartadas, mantidas: mantidas.length };
+}
+
+// Emissao que acabou de sair para o grupo de emissoes: card pendente igual
+// (mesma chave da trava + pontos ±2%) que ainda aguarda aprovacao vira
+// 'rejeitado' — senao ele seria aprovado depois e sairia repetido. So mexe em
+// 'pendente'; o que ja esta 'aprovado' na fila de envio nao e tocado.
+// Nunca pode quebrar o envio: qualquer erro so vira aviso no log.
+function descartarCardsIguaisAEnviada(ofertaId, dados) {
+  try {
+    if (!EMISSAO_REPETIDA_JANELA_MS) return;
+    const chave = chaveEmissaoRepetida(dados);
+    const p = pontosDaEmissao(dados);
+    if (!chave || p <= 0) return;
+    const descartadas = [];
+    for (const o of filaPendentes) {
+      if (!o || o.status !== 'pendente' || ehConteudoTsp(o.tipoConteudo)) continue;
+      if (String(o.id) === String(ofertaId)) continue;
+      if (chaveEmissaoRepetida(o.dadosExtraidos) !== chave) continue;
+      const po = pontosDaEmissao(o.dadosExtraidos);
+      if (!po || Math.abs(po - p) > p * EMISSAO_REPETIDA_TOL) continue;
+      o.status = 'rejeitado';
+      o.motivoFila = 'repetida da #' + ofertaId + ', enviada agora (limpeza automática)';
+      descartadas.push(o.id);
+    }
+    if (descartadas.length) {
+      salvarFila();
+      try { avisarMudancaFilaPassagens(); } catch {}
+      console.log('[REPETIDA] ' + descartadas.length + ' card(s) pendente(s) igual(is) à #'
+        + ofertaId + ' (enviada agora) descartado(s): ' + descartadas.join(', '));
+    }
+  } catch (e) {
+    console.warn('[REPETIDA] Falha ao descartar cards iguais à #' + ofertaId + ':', e.message);
+  }
 }
 setTimeout(() => {
   try { colapsarCardsRepetidos(); } catch (e) { console.warn('[REPETIDA] Limpeza no boot falhou:', e.message); }
