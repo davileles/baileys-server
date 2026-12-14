@@ -8327,7 +8327,7 @@ const GRUPOS_TEXTO_ESTRUTURADO = new Set([
 ]);
 
 const SYSTEM_CDV = 'Voce e especialista em passagens aereas com milhas para o mercado brasileiro. Seja GENEROSO: qualquer mencao a rota aerea, milhas/pontos, programa de fidelidade ou companhia aerea deve ser valido. Responda APENAS JSON sem markdown.';
-const PROGRAMAS_VALIDOS = 'Programa deve ser um destes: Smiles, Azul Fidelidade, Azul pelo Mundo, LATAM Pass, Iberia Plus, Privilege Club, Executive Club, TAP, AAdvantage, SUMA, Flying Club, Finnair Plus, Aeroplan.\nIMPORTANTE: TudoAzul = Azul Fidelidade. Tudo Azul = Azul Fidelidade. LatamPass = LATAM Pass.\nCabine deve ser exatamente "Economica" ou "Executiva".'
+const PROGRAMAS_VALIDOS = 'Programa deve ser um destes: Smiles, Azul Fidelidade, Azul pelo Mundo, LATAM Pass, Iberia Plus, Privilege Club, Executive Club, TAP, AAdvantage, SUMA, Flying Club, Finnair Plus, Aeroplan.\nIMPORTANTE: TudoAzul = Azul Fidelidade. Tudo Azul = Azul Fidelidade. LatamPass = LATAM Pass.\nEXCECAO AZUL PELO MUNDO: se a fonte mencionar "Azul pelo Mundo" (ou "azulpelomundo") em QUALQUER lugar — inclusive em "Operado por: Azul pelo Mundo" ou "Azul pelo Mundo (via Copa Airlines)" — o programa e "Azul pelo Mundo", mesmo que a fonte tambem diga TudoAzul ou Azul Fidelidade. Azul pelo Mundo usa os mesmos pontos, mas e outro site de resgate. Nesse caso a cia e a parceira citada (ex: "via Copa Airlines" = "COPA"), nunca "Azul".\nCabine deve ser exatamente "Economica" ou "Executiva".'
   + '\nREGRAS DE COMPANHIA AEREA (campo "cia"):'
   + '\n- "SAA" ou "South African Airways" deve ser sempre gravado como "South African".'
   + '\n- Voo NACIONAL dentro do Brasil (origem E destino brasileiros): a cia segue o programa — Smiles = "GOL"; Azul Fidelidade/TudoAzul = "Azul"; LATAM Pass = "LATAM". Nunca use outra cia nesses casos.'
@@ -8336,7 +8336,7 @@ const PROGRAMAS_VALIDOS = 'Programa deve ser um destes: Smiles, Azul Fidelidade,
   + '\n\nREGRAS DE PROGRAMA (campo "programa") — NAO CONFUNDA COM A CIA:'
   + '\n- O "programa" e o programa de fidelidade que EMITE o resgate, ou seja, de quem sao as milhas gastas. A "cia" e quem OPERA o voo. Frequentemente sao empresas diferentes.'
   + '\n- Em um screenshot, o programa e o DONO DO SITE/APP onde a busca foi feita: logo, cores, menus e rodape identificam o emissor. Textos como "A experiencia a bordo em outras companhias aereas pode ser diferente da Qatar Airways" indicam que o site e da Qatar (programa Privilege Club).'
-  + '\n- Frases do tipo "voos operados por X", "operado por X", "esta viagem inclui voos operados por X", "voando pela X" identificam APENAS a cia operadora. NUNCA transforme esse X em programa. Exemplo real: um print do site da Qatar mostrando "Esta viagem inclui voos operados por Latam Airlines Group" e um resgate de 22.000 e programa "Privilege Club" com cia "LATAM" — NAO e "LATAM Pass".'
+  + '\n- Frases do tipo "voos operados por X", "operado por X", "esta viagem inclui voos operados por X", "voando pela X" identificam APENAS a cia operadora. NUNCA transforme esse X em programa. Exemplo real: um print do site da Qatar mostrando "Esta viagem inclui voos operados por Latam Airlines Group" e um resgate de 22.000 e programa "Privilege Club" com cia "LATAM" — NAO e "LATAM Pass". Unica excecao: "Operado por: Azul pelo Mundo" define o programa "Azul pelo Mundo" (ver EXCECAO AZUL PELO MUNDO).'
   + '\n- Um mesmo trecho custa quantidades MUITO diferentes de milhas em cada programa. Errar o programa e mais grave que deixa-lo vazio.'
   + '\n- Se o programa nao estiver identificado com clareza na fonte, deixe "programa" VAZIO. Nunca deduza o programa a partir da cia operadora.'
   + '\n\nTARIFA PAGANTE (emissao em DINHEIRO, sem milhas):'
@@ -8545,6 +8545,25 @@ const JSON_INVALIDO = (i) => '{"resultados":[{"valido":false,"indice":'+i+'}]}';
 // Emissoes cujo programa seja Aeroplan ou Aegean nao devem alimentar a aba
 // Alertas do gerador-cdv — marcamos como invalidas (preserva indices p/ pareamento).
 const PROGRAMAS_BLOQUEADOS_ALERTA = /aeroplan|aegean/i;
+// Azul pelo Mundo usa os mesmos pontos do Azul Fidelidade, mas e outro site de
+// resgate (azulpelomundo). Os grupos escrevem "Programa: TudoAzul / Operado por:
+// Azul pelo Mundo (via Copa Airlines)" e a IA seguia a regra "TudoAzul = Azul
+// Fidelidade" (caso real #69046, 14/12/2026, BSB-PTY pela COPA). Se o texto de
+// origem cita Azul pelo Mundo, emissao classificada como Azul vira Azul pelo Mundo.
+const RE_AZUL_PELO_MUNDO = /azul\s*pelo\s*mundo|azulpelomundo/i;
+const RE_PROGRAMA_AZUL   = /^(azul( fidelidade)?|tudo ?azul)$/i;
+function corrigirAzulPeloMundo(resultados, itens) {
+  for (const r of resultados) {
+    if (!r?.valido) continue;
+    if (!RE_PROGRAMA_AZUL.test(String(r.programa || '').trim())) continue;
+    const texto = String((itens && itens[r.indice] && itens[r.indice].texto) || '');
+    if (!RE_AZUL_PELO_MUNDO.test(texto)) continue;
+    console.log('   [AZUL-MUNDO] ' + r.programa + ' -> Azul pelo Mundo (' + (r.origemCodigo || r.origem || '?') + '->' + (r.destinoCodigo || r.destino || '?') + ')');
+    r.programa = 'Azul pelo Mundo';
+    if (/^azul$/i.test(String(r.cia || '').trim())) r.cia = '';
+  }
+  return resultados;
+}
 function filtrarProgramasBloqueados(resultados) {
   return resultados.map(r => {
     if (r?.valido && PROGRAMAS_BLOQUEADOS_ALERTA.test(String(r.programa || ''))) {
@@ -8640,7 +8659,7 @@ async function classificarItens(itens, grupoId) {
         resultados.push(r || { valido:false, indice:indiceOriginal });
       }
     }
-    return filtrarProgramasBloqueados(resultados);
+    return filtrarProgramasBloqueados(corrigirAzulPeloMundo(resultados, itens));
   }
 
   if (grupoId === GRUPO_EXECUTIVA) {
@@ -8680,7 +8699,7 @@ async function classificarItens(itens, grupoId) {
         resultados.push(r || { valido:false, indice:indiceOriginal });
       }
     }
-    return filtrarProgramasBloqueados(resultados);
+    return filtrarProgramasBloqueados(corrigirAzulPeloMundo(resultados, itens));
   }
 
   if (GRUPOS_TEXTO_ESTRUTURADO.has(grupoId)) {
@@ -8718,7 +8737,7 @@ async function classificarItens(itens, grupoId) {
         resultados.push(r || { valido:false, indice:indiceOriginal });
       }
     }
-    return filtrarProgramasBloqueados(resultados);
+    return filtrarProgramasBloqueados(corrigirAzulPeloMundo(resultados, itens));
   }
 
   for (let i = 0; i < itens.length; i++) {
@@ -8755,7 +8774,7 @@ async function classificarItens(itens, grupoId) {
       resultados.push(r || { valido:false, indice:i });
     }
   }
-  return filtrarProgramasBloqueados(resultados);
+  return filtrarProgramasBloqueados(corrigirAzulPeloMundo(resultados, itens));
 }
 
 // ── PASSO 2: AGRUPAR E FORMATAR (CDV) ─────────────────────────────────────────
