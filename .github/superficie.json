@@ -263,7 +263,8 @@
         "function _gravarShardsMembros(",
         "function retirarCupomNaoCitado(",
         "function inserirNaFilaEnvio(",
-        "function temSeloFeriado("
+        "function temSeloFeriado(",
+        "app.post('/afiliados/sessoes'"
       ]
     },
     "radar-awin.js": {

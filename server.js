@@ -285,6 +285,7 @@ import { iniciarNotasShopee, estadoNotasShopee, tarefaParaExtensao, pedirRelator
   cancelarNota as cancelarNotaShopee, reemitirNota as reemitirNotaShopee, salvarTomadores as salvarTomadoresNotas } from './notas-shopee.js';
 import { diagnosticoComissaoShopee } from './notas-shopee-diag.js';
 import { atenderLongPollPaginasAmazon, registrarResultadoPaginaAmazon, estadoPaginasAmazon } from './paginas-amazon.js';
+import { registrarSessoes, estadoSessoes } from './sessoes-afiliados.js';
 import { iniciarPaginasMl, pedirPaginaMl, atenderLongPollPaginasMl, registrarResultadoPaginaMl, estadoPaginasMl, configurarAvisosPaginasMl, testarVerificacaoMl, zerarContagemPaginasMl } from './paginas-ml.js';
 
 // URL usada para testar a validade do token do painel de afiliados. Fica em
@@ -25274,6 +25275,22 @@ app.post('/amazon/pagina/resultado', (req, res) => {
 app.get('/amazon/pagina/estado', (req, res) => {
   res.set('Cache-Control', 'no-store');
   res.json({ ok: true, ...estadoPaginasAmazon() });
+});
+// ── SESSOES DE AFILIADO PELA EXTENSAO (sessoes-afiliados.js, 15/12/2026) ─────
+// A extensao (2.16.0+) le os cookies da Amazon/ML/Shopee do Chrome logado,
+// testa e manda aqui; vai para dados/tsp/sessoes_afiliados.json, lido pelo
+// coletor de comissoes. Mesmo token da extensao. O estado nunca devolve cookie.
+app.post('/afiliados/sessoes', (req, res) => {
+  if (!exigirExtensaoMl(req, res)) return;
+  try {
+    const r = registrarSessoes(req.body || {});
+    res.status(r.ok ? 200 : 400).json(r);
+  } catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
+});
+app.get('/afiliados/sessoes/estado', (req, res) => {
+  if (!exigirExtensaoMl(req, res)) return;
+  try { res.json({ ok: true, sessoes: estadoSessoes() }); }
+  catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
 });
 // Diagnostico: cupons que a pagina do produto declara agora.
 app.get('/amazon/cupons-pagina/:asin', async (req, res) => {

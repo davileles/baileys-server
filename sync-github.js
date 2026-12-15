@@ -97,6 +97,10 @@ export const NOMES_SINCRONIZAVEIS = new Set([
   // IA de perguntas dos alunos (ia-alunos.js, 01/12/2026): config, correcoes
   // feitas ao vivo no grupo de teste e a conversa recente.
   'ia_alunos.json',
+  // Cookies de sessao de afiliado (Amazon, ML, Shopee) enviados pela extensao
+  // Captura Tica (sessoes-afiliados.js, 15/12/2026). Lidos pelo coletor de
+  // comissoes no GitHub Actions. Segredo: so no repo PRIVADO de dados.
+  'sessoes_afiliados.json',
 ]);
 
 // Compat: modulos antigos listam Object.keys() daqui; e a visao da RAIZ.
