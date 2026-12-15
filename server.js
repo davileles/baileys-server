@@ -27794,9 +27794,10 @@ app.get('/grupos/membros/hoje', (req, res) => {
 // (/g/<slug>, eventos em GET /gg/cliques no proxy), no MESMO grupo. Cada clique
 // confirma no maximo um ADD e cada ADD e confirmado por no maximo um clique.
 // Migracao (troca entre grupos nossos) nao e entrada nem saida. O gasto vem da
-// planilha de trafego (aba trafego, via proxy), por dia, com o imposto opcional
-// TRAFEGO_IMPOSTO_PCT por cima. Campanha = ?o=<origem> da landing; a planilha
-// nao abre gasto por campanha, entao por campanha saem so cliques e entradas.
+// leitura diaria da Meta (proxy, GET /anuncios/diario) e, nos dias sem leitura,
+// da planilha de trafego (aba trafego, via proxy), com o imposto opcional
+// TRAFEGO_IMPOSTO_PCT por cima. Campanha = ?o=<origem> da landing; por campanha
+// saem so cliques e entradas. Por conjunto de anuncio: /trafego/conjuntos.
 const TRAFEGO_CONFIRMA_MIN = Math.max(1, parseInt(process.env.TRAFEGO_CONFIRMA_MIN || '10', 10) || 10);
 const TRAFEGO_IMPOSTO_PCT  = Math.max(0, parseFloat(process.env.TRAFEGO_IMPOSTO_PCT || '0') || 0);
 function _csvLinhas(txt) {
@@ -27835,6 +27836,226 @@ async function gastoTrafegoPorDia() {
   return out;
 }
 
+// Gasto de anuncio por dia lido da Meta (proxy, GET /anuncios/diario). Desde
+// 15/12/2026 a planilha nao traz mais o gasto de anuncio; ela fica como reserva
+// para os dias sem leitura e para o custo do estrategista. Cache de 10 min (2 min
+// quando a leitura falha, para nao martelar o proxy). Nunca lanca: falha vira
+// aviso e objeto vazio. `entradas` da Meta e o evento do pixel (toque no botao
+// da landing), nao a entrada real no grupo.
+const GASTO_META_CACHE_MS = 10 * 60 * 1000;
+const GASTO_META_CACHE_FALHA_MS = 2 * 60 * 1000;
+let _gastoMetaCache = null;   // { em, ttl, valor }
+async function gastoMetaPorDia() {
+  if (_gastoMetaCache && Date.now() - _gastoMetaCache.em < _gastoMetaCache.ttl) return _gastoMetaCache.valor;
+  let valor;
+  try {
+    const r = await fetch(CDV_PROXY_URL + '/anuncios/diario?painel=tica&dias=90', {
+      headers: { 'X-CDV-Op': CAMPANHAS_KEY }, signal: AbortSignal.timeout(30000) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    if (!d || !d.ok) throw new Error((d && d.erro) || 'resposta sem ok');
+    const porDia = {};
+    for (const x of Array.isArray(d.dias) ? d.dias : []) {
+      const dia = String(x && x.dia || '').slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dia)) continue;
+      porDia[dia] = { gasto: Number(x.gasto) || 0, entradas: Number(x.entradas) || 0, itens: (x.itens && typeof x.itens === 'object') ? x.itens : {} };
+    }
+    valor = { porDia, conjuntos: (d.conjuntos && typeof d.conjuntos === 'object') ? d.conjuntos : {},
+      nomes: (d.nomes && typeof d.nomes === 'object') ? d.nomes : {}, aviso: null };
+    _gastoMetaCache = { em: Date.now(), ttl: GASTO_META_CACHE_MS, valor };
+  } catch (e) {
+    valor = { porDia: {}, conjuntos: {}, nomes: {}, aviso: 'leitura diaria da Meta indisponivel: ' + e.message };
+    _gastoMetaCache = { em: Date.now(), ttl: GASTO_META_CACHE_FALHA_MS, valor };
+  }
+  return valor;
+}
+
+// Gasto de anuncio por dia no formato de gastoTrafegoPorDia(), juntando as duas
+// fontes: a planilha como base e, em todo dia que tem leitura da Meta, o gasto
+// da Meta no lugar de `anuncio` (fonte: 'meta'; os demais, fonte: 'planilha').
+// Nunca lanca: falhas viram avisos.
+async function gastoAnuncioPorDia() {
+  const avisos = [];
+  let gasto = {};
+  try { gasto = await gastoTrafegoPorDia(); } catch (e) { avisos.push('planilha: ' + e.message); }
+  for (const d of Object.keys(gasto)) gasto[d].fonte = 'planilha';
+  const meta = await gastoMetaPorDia();
+  if (meta.aviso) avisos.push(meta.aviso);
+  for (const [d, m] of Object.entries(meta.porDia)) {
+    const base = gasto[d] || { anuncio: 0, estrategista: 0, cliquesAnuncioPlanilha: null };
+    gasto[d] = { ...base, anuncio: Number(m.gasto) || 0, fonte: 'meta' };
+  }
+  return { gasto, avisos };
+}
+
+// Casa cada clique no convite (dentro da janela, t >= corte) com o ADD real
+// (sem migracao, sem semId) no MESMO grupo ate janelaMs depois. Cada clique
+// confirma no maximo um ADD e cada ADD e confirmado por no maximo um clique.
+// Devolve, na ordem cronologica dos cliques: [{ ck, t, add: { g, n, ts } | null }].
+// ADDs agrupados por grupo e ordenados por ts: cada clique acha o primeiro
+// ADD com ts >= t por busca binaria e avanca so dentro da janela (antes era
+// um find no array inteiro por clique: ~30 mil x 12 mil travava o event loop).
+function casarCliquesComAdds(cliques, evs, migracao, corte, janelaMs = TRAFEGO_CONFIRMA_MIN * 60000) {
+  const adds = [];   // ADDs reais (sem migracao), ordenados por ts
+  evs.forEach((e, i) => {
+    if (e.a !== 'add' || migracao.has(i) || e.semId) return;
+    const ts = new Date(e.ts).getTime();
+    if (Number.isFinite(ts)) adds.push({ ts, g: e.g, n: e.n, usado: false });   // ts invalido nunca casava
+  });
+  adds.sort((a, b) => a.ts - b.ts);
+  const porGrupo = new Map();   // g -> ADDs do grupo, na mesma ordem (por ts)
+  for (const a of adds) { const l = porGrupo.get(a.g); if (l) l.push(a); else porGrupo.set(a.g, [a]); }
+  const out = [];
+  for (const ck of [...cliques].sort((a, b) => String(a.em).localeCompare(String(b.em)))) {
+    const t = Date.parse(ck.em); if (!Number.isFinite(t) || t < corte) continue;
+    let add = null;
+    const lista = ck.jid ? porGrupo.get(ck.jid) : null;
+    if (lista) {
+      let lo = 0, hi = lista.length;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (lista[m].ts < t) lo = m + 1; else hi = m; }
+      for (let i = lo; i < lista.length && lista[i].ts <= t + janelaMs; i++) { if (!lista[i].usado) { add = lista[i]; break; } }
+    }
+    if (add) add.usado = true;
+    out.push({ ck, t, add: add ? { g: add.g, n: add.n, ts: add.ts } : null });
+  }
+  return out;
+}
+
+// Estadias (entrada -> saida) a partir dos eventos recentes, migracao
+// descontada (troca de grupo continua a estadia no grupo novo). `lim` = ate
+// onde a observacao vale (primeiro evento semId depois da entrada, ou agora);
+// saida depois de `lim` nao e confiavel e vira fim null. `semIdTs` (ordenado)
+// pode vir de um conjunto maior de eventos; sem ele, sai dos proprios recentes.
+function montarEstadias(recentes, migracao, agora, semIdTs = null) {
+  const sids = semIdTs || recentes.filter(e => e.semId).map(e => new Date(e.ts).getTime());
+  const proximoSemId = (t) => { let lo = 0, hi = sids.length; while (lo < hi) { const m = (lo + hi) >> 1; if (sids[m] <= t) lo = m + 1; else hi = m; } return lo < sids.length ? sids[lo] : null; };
+  const abertos = new Map(), estadias = [];
+  recentes.forEach((e, i) => {
+    if (e.semId) return;
+    const t = new Date(e.ts).getTime(), k = e.g + '|' + e.n;
+    if (migracao.has(i)) {
+      // Troca de grupo: a estadia continua — move a chave para o grupo novo.
+      if (e.a === 'add') { const st = [...abertos.values()].find(s => s.n === e.n && s.migrando); if (st) { st.migrando = false; abertos.delete(st.k); st.k = k; st.g = e.g; abertos.set(k, st); return; } }
+      else { const st = abertos.get(k); if (st) { st.migrando = true; } return; }
+    }
+    if (e.a === 'add') { if (abertos.has(k)) estadias.push(abertos.get(k)); abertos.set(k, { k, g: e.g, n: e.n, ini: t, fim: null }); }
+    else { const st = abertos.get(k); if (!st) return; abertos.delete(k); st.fim = t; estadias.push(st); }
+  });
+  for (const st of abertos.values()) estadias.push(st);
+  for (const st of estadias) { const gap = proximoSemId(st.ini); st.lim = (gap != null && gap < agora) ? gap : agora; if (st.fim != null && st.fim > st.lim) st.fim = null; }
+  return estadias;
+}
+
+// Agregacao por conjunto de anuncio (pura: recebe tudo pronto). `evs` = eventos
+// do ledger ja filtrados nos destinos; `meta` = { porDia, conjuntos, nomes } de
+// gastoMetaPorDia(). Chave da linha = utm_content do clique (nome do conjunto
+// na Meta) mapeado para o item do painel por meta.conjuntos.
+const TRAFEGO_HORIZONTES_D = [1, 3, 7, 30];
+function _normNomeConjunto(s) { return String(s ?? '').normalize('NFC').trim().replace(/\s+/g, ' '); }
+function agregarTrafegoPorConjunto({ cliques, evs, meta, agora, dias }) {
+  const DIA = 86400000;
+  const corte = agora - dias * DIA;
+  const fator = 1 + TRAFEGO_IMPOSTO_PCT / 100;
+  const r1 = (n) => +n.toFixed(1), r2 = (n) => +n.toFixed(2);
+  const avisos = [];
+  // Cliques e ADDs exatamente como em /grupos/membros/trafego.
+  const evsT = evs.filter(e => new Date(e.ts).getTime() >= corte - 3600000);
+  const migT = classificarMovimentos(evsT).migracao;
+  const casados = casarCliquesComAdds(cliques || [], evsT, migT, corte);
+  // Estadias como em /grupos/membros/ltv (janela de eventos = dias + 2).
+  const recentes = evs.filter(e => new Date(e.ts).getTime() >= agora - (dias + 2) * DIA);
+  const migR = classificarMovimentos(recentes).migracao;
+  const semIdTs = evs.filter(e => e.semId).map(e => new Date(e.ts).getTime());
+  const estadias = montarEstadias(recentes, migR, agora, semIdTs);
+  const estPorEntrada = new Map();
+  for (const st of estadias) { const k = st.n + '|' + st.ini; if (!estPorEntrada.has(k)) estPorEntrada.set(k, st); }
+
+  const conjuntosNorm = new Map();
+  for (const [nome, item] of Object.entries((meta && meta.conjuntos) || {})) conjuntosNorm.set(_normNomeConjunto(nome), item);
+  const nomes = (meta && meta.nomes) || {};
+  const porDiaMeta = (meta && meta.porDia) || {};
+  const hoje = _censoDia(new Date(agora).toISOString());
+  const diaCorte = _censoDia(new Date(corte).toISOString());
+  const diasMetaJanela = Object.keys(porDiaMeta).filter(d => d >= diaCorte && d <= hoje).sort();
+
+  const linhas = new Map();
+  let identificados = 0, semIdentificacao = 0, entradasConfirmadas = 0;
+  for (const { ck, t, add } of casados) {
+    const nomeCj = _normNomeConjunto(ck.utm && ck.utm.content);
+    let id;
+    if (nomeCj) {
+      identificados++;
+      const item = conjuntosNorm.get(nomeCj);
+      id = item != null ? { tipo: 'conjunto', chave: String(item), nome: nomes[item] || nomeCj }
+                        : { tipo: 'conjunto-sem-gasto', chave: 'nome:' + nomeCj, nome: nomeCj };
+    } else {
+      semIdentificacao++;
+      const origem = ck.origem || 'direto';
+      id = { tipo: 'sem-identificacao', chave: 'origem:' + origem, nome: 'Sem identificação · ' + origem };
+    }
+    const l = linhas.get(id.chave) || (linhas.set(id.chave, { ...id, cliquesConvite: 0, entradasConfirmadas: 0, _est: [], _primeiro: t }), linhas.get(id.chave));
+    l.cliquesConvite++;
+    if (t < l._primeiro) l._primeiro = t;
+    if (add) {
+      l.entradasConfirmadas++; entradasConfirmadas++;
+      const st = estPorEntrada.get(add.n + '|' + add.ts);
+      if (st) l._est.push(st);
+    }
+  }
+
+  const saida = [...linhas.values()].map(l => {
+    const ficaram = {};
+    for (const h of TRAFEGO_HORIZONTES_D) {
+      const ms = h * DIA;
+      let base = 0, fic = 0;
+      for (const st of l._est) { if ((st.lim - st.ini) < ms) continue; base++; if (!(st.fim != null && (st.fim - st.ini) < ms)) fic++; }
+      ficaram[h] = { base, ficaram: fic, pct: base ? r1(fic / base * 100) : null };
+    }
+    const aindaNoGrupo = l._est.filter(st => st.fim == null).length;
+    const out = { tipo: l.tipo, chave: l.chave, nome: l.nome, cliquesConvite: l.cliquesConvite, entradasConfirmadas: l.entradasConfirmadas,
+      cliqueParaEntrada: l.cliquesConvite ? r1(l.entradasConfirmadas / l.cliquesConvite * 100) : null,
+      aindaNoGrupo, saidas: l._est.length - aindaNoGrupo, ficaram };
+    if (l.tipo === 'conjunto') {
+      const desde = _censoDia(new Date(l._primeiro).toISOString());
+      let g = 0, em = 0, diasCom = 0;
+      for (const d of diasMetaJanela) {
+        if (d < desde) continue;
+        diasCom++;
+        const it = (porDiaMeta[d].itens || {})[l.chave];
+        if (it) { g += Number(it.gasto) || 0; em += Number(it.entradas) || 0; }
+      }
+      const gasto = r2(g * fator);
+      const cobertura = em > 0 ? r1(l.cliquesConvite / em * 100) : null;
+      Object.assign(out, { desde, gasto, entradasMeta: em, cobertura, parcial: cobertura == null || cobertura < 80,
+        custoEntrada: (gasto > 0 && l.entradasConfirmadas > 0) ? r2(gasto / l.entradasConfirmadas) : null,
+        custoQuemFicou: (gasto > 0 && aindaNoGrupo > 0) ? r2(gasto / aindaNoGrupo) : null,
+        diasComGasto: diasCom });
+    }
+    return out;
+  }).sort((a, b) => {
+    const sa = a.tipo === 'sem-identificacao' ? 1 : 0, sb = b.tipo === 'sem-identificacao' ? 1 : 0;
+    if (sa !== sb) return sa - sb;
+    return ((b.gasto || 0) - (a.gasto || 0)) || (b.cliquesConvite - a.cliquesConvite);
+  });
+
+  // Entradas e saidas reais (sem migracao) na janela, como em /trafego.
+  let entradasNovas = 0, saidas = 0;
+  evsT.forEach((e, i) => {
+    if (new Date(e.ts).getTime() < corte || migT.has(i)) return;
+    if (e.a === 'add') entradasNovas++; else saidas++;
+  });
+  const gastoTotal = diasMetaJanela.reduce((s, d) => s + (Number(porDiaMeta[d].gasto) || 0), 0);
+
+  if (!diasMetaJanela.length) avisos.push('gasto por conjunto ainda sem leitura diaria da Meta');
+  if (!identificados) avisos.push('nenhum anuncio com o parametro de URL ainda');
+  return {
+    avisos,
+    total: { cliquesConvite: casados.length, entradasConfirmadas, identificados, semIdentificacao,
+      gasto: r2(gastoTotal * fator), diasComGasto: diasMetaJanela.length, entradasNovas, saidas },
+    linhas: saida,
+  };
+}
+
 // GET /grupos/membros/trafego?dias=30
 app.get('/grupos/membros/trafego', async (req, res) => {
   const dias = Math.min(Math.max(parseInt(req.query.dias || '30', 10) || 30, 1), 90);
@@ -27847,26 +28068,20 @@ app.get('/grupos/membros/trafego', async (req, res) => {
     if (d && d.ok) cliques = d.eventos || []; else avisos.push('cliques no convite indisponiveis');
     if (dias > 31) avisos.push('cliques no convite cobrem no maximo 31 dias');
   } catch (e) { avisos.push('cliques no convite: ' + e.message); }
-  try { gasto = await gastoTrafegoPorDia(); } catch (e) { avisos.push('planilha: ' + e.message); }
+  try { const ga = await gastoAnuncioPorDia(); gasto = ga.gasto; avisos.push(...ga.avisos); } catch (e) { avisos.push('gasto de anuncio: ' + e.message); }
 
   const destinos = new Set(censoAlvos());
   const evs = _membrosLog.eventos.filter(e => destinos.has(e.g) && new Date(e.ts).getTime() >= corte - 3600000);
   const { migracao } = classificarMovimentos(evs);
-  const adds = [];   // ADDs reais (sem migracao), ordenados por ts
-  evs.forEach((e, i) => { if (e.a === 'add' && !migracao.has(i) && !e.semId) adds.push({ ts: new Date(e.ts).getTime(), g: e.g, usado: false }); });
-  adds.sort((a, b) => a.ts - b.ts);
 
-  const janela = TRAFEGO_CONFIRMA_MIN * 60000;
   const porDia = {}, porOrigem = {};
   const diaDe = (ms) => _censoDia(new Date(ms).toISOString());
   const reg = (d) => porDia[d] || (porDia[d] = { dia: d, cliquesConvite: 0, entradasConfirmadas: 0, entradasNovas: 0, saidas: 0, migracoes: 0 });
-  for (const ck of cliques.sort((a, b) => String(a.em).localeCompare(String(b.em)))) {
-    const t = Date.parse(ck.em); if (!Number.isFinite(t) || t < corte) continue;
+  for (const { ck, t, add } of casarCliquesComAdds(cliques, evs, migracao, corte)) {
     const d = reg(diaDe(t)); d.cliquesConvite++;
     const o = porOrigem[ck.origem || 'direto'] || (porOrigem[ck.origem || 'direto'] = { origem: ck.origem || 'direto', cliquesConvite: 0, entradasConfirmadas: 0 });
     o.cliquesConvite++;
-    const add = ck.jid ? adds.find(a => !a.usado && a.g === ck.jid && a.ts >= t && a.ts <= t + janela) : null;
-    if (add) { add.usado = true; d.entradasConfirmadas++; o.entradasConfirmadas++; }
+    if (add) { d.entradasConfirmadas++; o.entradasConfirmadas++; }
   }
   evs.forEach((e, i) => {
     const t = new Date(e.ts).getTime(); if (t < corte) return;
@@ -27895,8 +28110,38 @@ app.get('/grupos/membros/trafego', async (req, res) => {
   const campanhas = Object.values(porOrigem).map(o => ({ ...o, cliqueParaEntrada: o.cliquesConvite ? +(o.entradasConfirmadas / o.cliquesConvite * 100).toFixed(1) : null }))
     .sort((a, b) => b.cliquesConvite - a.cliquesConvite);
 
-  res.json({ ok: true, dias, regras: { confirmaMin: TRAFEGO_CONFIRMA_MIN, impostoPct: TRAFEGO_IMPOSTO_PCT, fonteGasto: 'planilha trafego (via proxy)' },
+  res.json({ ok: true, dias, regras: { confirmaMin: TRAFEGO_CONFIRMA_MIN, impostoPct: TRAFEGO_IMPOSTO_PCT, fonteGasto: 'leitura diaria da Meta (via proxy); planilha nos dias sem leitura' },
     avisos, total: tot, campanhas, serie });
+});
+
+// GET /grupos/membros/trafego/conjuntos?dias=30 — o mesmo casamento clique ->
+// entrada confirmada de /trafego, aberto por conjunto de anuncio (utm_content
+// do clique = nome do conjunto na Meta, mapeado para o item do painel pelo
+// proxy). Por linha: cliques, entradas confirmadas, quem ainda esta no grupo,
+// retencao em 1/3/7/30 dias e, para conjunto com gasto, custo por entrada e
+// por quem ficou (gasto da Meta so a partir do primeiro clique identificado).
+// `cobertura` = cliques no convite ÷ entradas do pixel: baixa = parte dos
+// anuncios do conjunto ainda sem o parametro de URL.
+// Exige sessao da operacao principal.
+app.get('/grupos/membros/trafego/conjuntos', async (req, res) => {
+  if (!req.autenticado) return res.status(401).json({ ok: false, erro: 'Sessao invalida ou expirada — faca login novamente.' });
+  if (req.tenantId !== TENANT_PADRAO) return res.status(403).json({ ok: false, erro: 'Visao so da operacao principal.' });
+  const dias = Math.min(Math.max(parseInt(req.query.dias || '30', 10) || 30, 1), 31);
+  const agora = Date.now();
+  const avisos = [];
+  let cliques = [];
+  try {
+    const r = await fetch(CDV_PROXY_URL + '/gg/cliques?dias=' + dias, { signal: AbortSignal.timeout(30000) });
+    const d = await r.json();
+    if (d && d.ok) cliques = d.eventos || []; else avisos.push('cliques no convite indisponiveis');
+  } catch (e) { avisos.push('cliques no convite: ' + e.message); }
+  const meta = await gastoMetaPorDia();
+  if (meta.aviso) avisos.push(meta.aviso);
+  const destinos = new Set(censoAlvos());
+  const evs = _membrosLog.eventos.filter(e => destinos.has(e.g));
+  const r = agregarTrafegoPorConjunto({ cliques, evs, meta, agora, dias });
+  res.json({ ok: true, dias, regras: { confirmaMin: TRAFEGO_CONFIRMA_MIN, impostoPct: TRAFEGO_IMPOSTO_PCT, horizontes: TRAFEGO_HORIZONTES_D },
+    avisos: [...avisos, ...r.avisos], total: r.total, linhas: r.linhas });
 });
 
 // ── QUEM ENTROU FICOU? COORTES POR DIA, LTV ÷ CAC ───────────────────────────
@@ -27939,29 +28184,15 @@ app.get('/grupos/membros/ltv', async (req, res) => {
   const avisos = [];
   let comissoes = {}, gasto = {};
   try { comissoes = await comissoesPorDia(de, hoje); } catch (e) { avisos.push('comissoes: ' + e.message); }
-  try { gasto = await gastoTrafegoPorDia(); } catch (e) { avisos.push('planilha: ' + e.message); }
+  try { const ga = await gastoAnuncioPorDia(); gasto = ga.gasto; avisos.push(...ga.avisos); } catch (e) { avisos.push('gasto de anuncio: ' + e.message); }
 
   // Estadias (entrada -> saida) so nos destinos TSP, migracao descontada.
   const destinos = new Set(censoAlvos());
   const evs = _membrosLog.eventos.filter(e => destinos.has(e.g));
   const { migracao } = classificarMovimentos(evs.filter(e => new Date(e.ts).getTime() >= agora - (dias + 2) * 86400000));
   const semIdTs = evs.filter(e => e.semId).map(e => new Date(e.ts).getTime());
-  const proximoSemId = (t) => { let lo = 0, hi = semIdTs.length; while (lo < hi) { const m = (lo + hi) >> 1; if (semIdTs[m] <= t) lo = m + 1; else hi = m; } return lo < semIdTs.length ? semIdTs[lo] : null; };
-  const abertos = new Map(), estadias = [];
   const recentes = evs.filter(e => new Date(e.ts).getTime() >= agora - (dias + 2) * 86400000);
-  recentes.forEach((e, i) => {
-    if (e.semId) return;
-    const t = new Date(e.ts).getTime(), k = e.g + '|' + e.n;
-    if (migracao.has(i)) {
-      // Troca de grupo: a estadia continua — move a chave para o grupo novo.
-      if (e.a === 'add') { const st = [...abertos.values()].find(s => s.n === e.n && s.migrando); if (st) { st.migrando = false; abertos.delete(st.k); st.k = k; st.g = e.g; abertos.set(k, st); return; } }
-      else { const st = abertos.get(k); if (st) { st.migrando = true; } return; }
-    }
-    if (e.a === 'add') { if (abertos.has(k)) estadias.push(abertos.get(k)); abertos.set(k, { k, g: e.g, n: e.n, ini: t, fim: null }); }
-    else { const st = abertos.get(k); if (!st) return; abertos.delete(k); st.fim = t; estadias.push(st); }
-  });
-  for (const st of abertos.values()) estadias.push(st);
-  for (const st of estadias) { const gap = proximoSemId(st.ini); st.lim = (gap != null && gap < agora) ? gap : agora; if (st.fim != null && st.fim > st.lim) st.fim = null; }
+  const estadias = montarEstadias(recentes, migracao, agora, semIdTs);
 
   // Saidas por dia (sem migracao) e base do censo: vida media da base.
   const saidasPorDia = {}, entradasPorDia = {};
@@ -28017,7 +28248,7 @@ app.get('/grupos/membros/ltv', async (req, res) => {
 // ── FINANCEIRO MENSAL ────────────────────────────────────────────────────────
 // As plataformas nao entregam venda a venda, entao o resumo trabalha com o que
 // existe: comissao por plataforma e por dia (coletores, via proxy), gasto de
-// anuncio da planilha com imposto opcional, e a base de membros pelo censo.
+// anuncio (Meta; planilha nos dias sem leitura) com imposto opcional, e a base de membros pelo censo.
 // Receita por clique por loja diz onde vale disparar; receita por membro
 // alimenta o LTV; mes anterior nos MESMOS dias da a comparacao honesta.
 async function _financeiroDoPeriodo(de, ate) {
@@ -28055,7 +28286,7 @@ app.get('/financeiro/mensal', async (req, res) => {
   let atual = { plataformas: {}, porDia: {} }, anterior = { plataformas: {}, porDia: {} }, gasto = {};
   try { atual = await _financeiroDoPeriodo(ini, ate); } catch (e) { avisos.push('comissoes: ' + e.message); }
   try { anterior = await _financeiroDoPeriodo(antIni, antAte); } catch (e) { avisos.push('comissoes (mes anterior): ' + e.message); }
-  try { gasto = await gastoTrafegoPorDia(); } catch (e) { avisos.push('planilha: ' + e.message); }
+  try { const ga = await gastoAnuncioPorDia(); gasto = ga.gasto; avisos.push(...ga.avisos); } catch (e) { avisos.push('gasto de anuncio: ' + e.message); }
   const fator = 1 + TRAFEGO_IMPOSTO_PCT / 100;
   const somaGasto = (a, b) => Object.entries(gasto).filter(([d]) => d >= a && d <= b).reduce((acc, [, g]) => { acc.anuncio += g.anuncio * fator; acc.estrategista += g.estrategista; return acc; }, { anuncio: 0, estrategista: 0 });
   const gAtual = somaGasto(ini, ate), gAnt = somaGasto(antIni, antAte);
