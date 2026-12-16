@@ -30,7 +30,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { agendarPush, baixarArquivoDoGitHub } from './sync-github.js';
 import { registrarSeloPreco, registrarSeloQueda, registrarSeloLinhas, listarVitrine, itemVitrine, salvarItemVitrine, removerItemVitrine, cupomPorCodigo, cupomVigente, calcularDesconto, marcarDisparo, itensDoGrupo,
-         buscarProdutos as buscarProdutosAmazon, normalizar as normalizarAmazon } from './radar-amazon.js';
+         buscarProdutos as buscarProdutosAmazon, normalizar as normalizarAmazon, lerCuponsPaginaAmazon } from './radar-amazon.js';
 import { credencialTsp } from './config-tsp.js';
 import { classificarProduto, categoriaConfiavel, avaliarCuradoriaNicho } from './categorizador.js';
 import { buscarProdutoShopee, normalizarShopee, credenciaisShopeeOk } from './radar-shopee.js';
@@ -1748,11 +1748,76 @@ export function estadoEpc() {
 // Cupom que o OPERADOR vinculou ao produto (campo cupom da vitrine). Regra da
 // operacao: o monitor nunca escolhe cupom da base sozinho — so usa o que foi
 // informado para aquele produto.
+//
+// Cupom SEM CODIGO na Amazon (16/12/2026): vinculo que e frase ("15% DE
+// DESCONTO NO CARRINHO"), nao codigo, so entra com a PAGINA do produto
+// confirmando a promocao ha pouco (CUPOM_PAGINA_VALIDADE_MS). O Whisky Bell's
+// (B07FPYWGSR) saiu com "CUPOM 15% DE DESCONTO NO CARRINHO", vinculo de
+// setembro valido ate 31/12, e a pagina ja nao tinha a promocao: preco, De/Por
+// e selo calculados sobre um preco que nao existia no carrinho. Sem confirmacao
+// (pagina sem a promocao, pagina indisponivel ou nunca conferida) a oferta e
+// avaliada e publicada so pelo preco de etiqueta.
+const CUPOM_PAGINA_VALIDADE_MS = 30 * 60000;
+const _cupomPaginaConf = new Map();   // asin -> { em, ok, motivo, cod }
+
+function cupomSemCodigo(cod) { return /[\s%]/.test(String(cod || '').trim()); }
+
+// O cupom vinculado ao item precisa da confirmacao da pagina?
+function cupomExigePagina(item) {
+  const cod = String(item?.cupom || '').trim();
+  return !!cod && ehItemAmazon(item) && cupomSemCodigo(cod);
+}
+
+/**
+ * O cupom vinculado ao item pode ser aplicado agora? true para cupom com codigo
+ * e para outras lojas (regra antiga); cupom sem codigo da Amazon so com a
+ * confirmacao da pagina valida (confirmarCupomVinculadoNaPagina).
+ */
+export function cupomVinculadoLiberado(item) {
+  if (!cupomExigePagina(item)) return true;
+  const cod = String(item.cupom).trim();
+  const c = _cupomPaginaConf.get(String(item.asin || ''));
+  return !!(c && c.ok === true && c.cod === cod && (Date.now() - c.em) < CUPOM_PAGINA_VALIDADE_MS);
+}
+
+/**
+ * Confere na pagina do produto o cupom sem codigo vinculado a um item da
+ * Amazon. Nao faz nada (nem le pagina) para outras lojas, item sem cupom,
+ * cupom com codigo ou cupom fora da base/vencido. Nunca lanca.
+ */
+export async function confirmarCupomVinculadoNaPagina(item) {
+  try {
+    if (!cupomExigePagina(item)) return;
+    const cod = String(item.cupom).trim();
+    const reg = cupomPorCodigo(item.loja, cod);
+    if (!reg || !cupomVigente(reg)) return;
+    const asin = String(item.asin);
+    let ok = false, motivo = 'pagina indisponivel';
+    try {
+      const r = await lerCuponsPaginaAmazon(asin);
+      if (r?.ok) {
+        const emReais = reg.tipo === 'reais';
+        ok = (r.cupons || []).some(x => x && !x.primeiraCompra && !x.prime && !x.pagamento
+          && (emReais ? x.tipo === 'valor' : x.tipo === 'pct')
+          && Number(x.valor) === Number(reg.valor));
+        motivo = ok ? null : 'pagina sem a promocao';
+      }
+    } catch (e) { ok = false; motivo = 'pagina indisponivel'; }
+    const ant = _cupomPaginaConf.get(asin);
+    _cupomPaginaConf.set(asin, { em: Date.now(), ok, motivo, cod });
+    if (_cupomPaginaConf.size > 500) _cupomPaginaConf.delete(_cupomPaginaConf.keys().next().value);
+    const mudou = !ant || ant.ok !== ok || ant.cod !== cod;
+    if (mudou && !ok) console.log('[PRECOS] Cupom vinculado ' + cod + ' de ' + asin + ' NAO confirmado na pagina (' + motivo + ') — segue sem cupom.');
+    else if (mudou && ok) console.log('[PRECOS] Cupom vinculado ' + cod + ' de ' + asin + ' confirmado na pagina.');
+  } catch (e) { /* conferencia nunca segura a varredura nem o disparo */ }
+}
+
 function cupomVinculado(item, preco) {
   const cod = String(item?.cupom || '').trim();
   if (!cod || !Number.isFinite(preco) || preco <= 0) return null;
   const reg = cupomPorCodigo(item.loja, cod);
   if (!reg || !cupomVigente(reg)) return null;
+  if (!cupomVinculadoLiberado(item)) return null;
   const desconto = calcularDesconto(reg, preco);
   return desconto > 0 ? { reg, desconto } : null;
 }
@@ -2713,6 +2778,7 @@ export async function avaliarAgoraAmazon(itens, { origem = 'keepa-radar', maxCan
       for (const item of lote) {
         const leitura = mapa.get(item.asin);
         if (!leitura) { resumo.falhas++; continue; }
+        if (Number.isFinite(leitura.preco) && leitura.preco > 0) await confirmarCupomVinculadoNaPagina(item);
         try { processarLeituraVarredura(item, leitura, resumo, aprovados); }
         catch (e) { resumo.falhas++; if (resumo.erros.length < 10) resumo.erros.push({ asin: item.asin, erro: e.message }); }
       }
@@ -2801,6 +2867,7 @@ export async function varrer({ manual = false } = {}) {
             }
             falhar(item, 'ASIN nao retornado pela API da Amazon'); continue;
           }
+          if (Number.isFinite(leitura.preco) && leitura.preco > 0) await confirmarCupomVinculadoNaPagina(item);
           try { processar(item, leitura); }
           catch (e) { falhar(item, e.message); }
         }
@@ -2975,11 +3042,23 @@ async function enviarPrevias(lista) {
     if (!credenciaisAmazonOk()) {
       for (const { av } of amz) montados.set(av.asin, { erro: 'Amazon nao configurada' });
     } else {
-      try {
-        const m = await _deps.montarAmazon(amz.map(({ av }) => av.asin), codigoCupom, optsMontagem);
-        for (const o of m?.prontos || []) montados.set(o.asin, { o });
-        for (const d of m?.descartados || []) montados.set(d.asin, { erro: d.motivo });
-      } catch (e) { for (const { av } of amz) montados.set(av.asin, { erro: e.message }); }
+      // Cupom sem codigo nao confirmado na pagina (16/12/2026): o montador
+      // recalcula o vinculado sozinho, entao esses itens vao em lote separado
+      // com 'nenhum'. Candidato que so passou pelo cupom nao monta.
+      const porCupom = new Map();   // codigoCupom -> [asin]
+      for (const { av, item } of amz) {
+        const cc = codigoCupom ?? await codigoCupomMontagemAmazon(item);
+        if (dependiaDoCupomBloqueado(item, av)) { montados.set(av.asin, { erro: MOTIVO_CUPOM_NAO_CONFIRMADO }); continue; }
+        if (!porCupom.has(cc)) porCupom.set(cc, []);
+        porCupom.get(cc).push(av.asin);
+      }
+      for (const [cc, asins] of porCupom) {
+        try {
+          const m = await _deps.montarAmazon(asins, cc, optsMontagem);
+          for (const o of m?.prontos || []) montados.set(o.asin, { o });
+          for (const d of m?.descartados || []) montados.set(d.asin, { erro: d.motivo });
+        } catch (e) { for (const a of asins) montados.set(a, { erro: e.message }); }
+      }
     }
   }
   // Shopee e ML, item a item.
@@ -3282,10 +3361,29 @@ function registrarDisparo(reg) {
  */
 // Monta UM produto pelo montador da loja. `opts` so e repassado quando vem
 // (rastrear:false na releitura de preco), para o disparo seguir identico.
+// Cupom para a montagem da Amazon pelo monitor. O montador (montarAmazon =
+// montarOfertasVitrine) recalcula o cupom vinculado a partir do item da vitrine
+// por conta propria: cupom sem codigo nao confirmado na pagina vai como
+// 'nenhum' para a oferta nunca sair com ele (16/12/2026).
+async function codigoCupomMontagemAmazon(item) {
+  if (!_cfg.publicacao.aplicarCupom) return 'nenhum';
+  await confirmarCupomVinculadoNaPagina(item);
+  return cupomVinculadoLiberado(item) ? null : 'nenhum';
+}
+
+const MOTIVO_CUPOM_NAO_CONFIRMADO = 'cupom sem codigo nao confirmado na pagina (a queda dependia dele)';
+// Candidato que so passou pelo cupom vinculado sem codigo, agora sem confirmacao.
+function dependiaDoCupomBloqueado(item, candidato) {
+  return candidato?.via === 'cupom' && cupomExigePagina(item)
+    && String(candidato.cupom || '').trim() === String(item.cupom || '').trim()
+    && !cupomVinculadoLiberado(item);
+}
+
 async function montarItemMonitor(item, opts = null) {
   // null = o montador usa o cupom vinculado ao item (e nada alem dele);
   // 'nenhum' = sai sem cupom mesmo havendo vinculo.
-  const codigoCupom = _cfg.publicacao.aplicarCupom ? null : 'nenhum';
+  let codigoCupom = _cfg.publicacao.aplicarCupom ? null : 'nenhum';
+  if (codigoCupom === null && ehItemAmazon(item)) codigoCupom = await codigoCupomMontagemAmazon(item);
   let montado;
   if (item.loja === 'Shopee') {
     if (!credenciaisShopeeOk()) return { ok: false, motivo: 'Shopee nao configurada' };
@@ -3307,6 +3405,12 @@ async function montarItemMonitor(item, opts = null) {
 }
 
 export async function dispararMonitorado(item, candidato = {}) {
+  // Cupom sem codigo da Amazon: confere a pagina antes de montar; se a queda
+  // do candidato vinha dele e a pagina nao confirma, nao publica.
+  if (_cfg.publicacao.aplicarCupom && ehItemAmazon(item)) {
+    await confirmarCupomVinculadoNaPagina(item);
+    if (dependiaDoCupomBloqueado(item, candidato)) return { ok: false, motivo: MOTIVO_CUPOM_NAO_CONFIRMADO };
+  }
   const mt = await montarItemMonitor(item);
   if (!mt.ok) return mt;
   const o = mt.o;
