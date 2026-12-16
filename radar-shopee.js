@@ -383,12 +383,110 @@ async function marcarRastreio(p, node) {
   try {
     const ref = refDoDisparo(p);
     if (!ref) return;
-    const marcado = await gerarLinkAfiliado(node?.productLink || p.link, [ref]).catch(() => null);
+    const origem = node?.productLink || p.link;
+    const marcado = await gerarLinkAfiliado(origem, [ref]).catch(() => null);
+    if (marcado) registrarOrigemShopee(marcado, origem, ref);
     p.link = marcado || aplicarRefNoLink(p.link, 'shopee', ref);
   } catch (e) {
     console.log('[SHOPEE] rastreio falhou (oferta segue sem marcação):', e.message);
   }
 }
+
+// ── SUB_ID POR NICHO DO GRUPO (16/12/2026) ────────────────────────────────
+// O link curto sai uma vez por oferta com subIds [ref]. Na hora do envio a um
+// grupo do TSP, linkShopeeDoNicho troca esse link por uma variante gerada com
+// [ref, 'n' + nicho] (ex.: ["58210633518","nbebidas"]), para o relatorio de
+// conversoes dizer de qual nicho veio a comissao. A origem do produto vem do
+// mapa linkCurto -> {origem, ref}, preenchido em marcarRastreio (so o link do
+// produto: o link de resgate de cupom nunca entra aqui). Fica em memoria: link
+// gerado antes de um deploy sai com o link original.
+// Regras duras: nunca derruba nem atrasa o envio. Link fora do mapa, nicho
+// desconhecido, erro ou demora acima de 4 s = link original. Desliga sem
+// deploy com SHOPEE_SUBID_NICHO=0.
+export const NICHOS_SUBID = ['babykids', 'bebidas', 'ferramentas', 'geral'];
+const RE_HOST_SHOPEE = /(^|\.)shopee\.com(\.br)?$|^shp\.ee$|^shope\.ee$/i;
+const ORIGENS_MAX = 3000;
+const _origemDoLink = new Map();   // linkCurto -> { origem, ref }
+
+export function subIdNichoAtivo() {
+  return String(process.env.SHOPEE_SUBID_NICHO ?? '1').trim() !== '0';
+}
+
+export function registrarOrigemShopee(linkCurto, origem, ref) {
+  if (!linkCurto || !origem || !ref) return;
+  const k = String(linkCurto);
+  _origemDoLink.delete(k);
+  _origemDoLink.set(k, { origem: String(origem), ref: String(ref) });
+  while (_origemDoLink.size > ORIGENS_MAX) _origemDoLink.delete(_origemDoLink.keys().next().value);
+}
+
+/**
+ * Fabrica do resolvedor (injetavel para teste). Devolve
+ * async (linkCurto, nicho) => link, que NUNCA lanca e sempre devolve um link:
+ * a variante do nicho quando der, senao o proprio linkCurto.
+ *   gerar(origem, subIds)  -> Promise<string|null>   (gerarLinkAfiliado)
+ *   origemDe(linkCurto)    -> {origem, ref}|null
+ *   ativo()                -> boolean                 (SHOPEE_SUBID_NICHO)
+ */
+export function criarResolvedorNichoShopee({
+  gerar, origemDe, ativo = () => true, agora = () => Date.now(),
+  limiteMs = 4000, negativoMs = 10 * 60 * 1000, max = 3000,
+} = {}) {
+  const cache = new Map();   // chave -> { link } | { falhaAte }
+  const emVoo = new Map();   // chave -> Promise<string|null>
+  const guardar = (k, v) => {
+    cache.delete(k); cache.set(k, v);
+    while (cache.size > max) cache.delete(cache.keys().next().value);
+  };
+  return async function resolver(linkCurto, nicho) {
+    const original = linkCurto;
+    try {
+      if (!linkCurto || !ativo()) return original;
+      const slug = String(nicho || '').toLowerCase();
+      if (!NICHOS_SUBID.includes(slug)) return original;
+      let host;
+      try { host = new URL(String(linkCurto)).hostname; } catch { return original; }
+      if (!RE_HOST_SHOPEE.test(host)) return original;
+      const info = origemDe(String(linkCurto));
+      if (!info || !info.origem || !info.ref) return original;
+      const k = String(linkCurto) + '|' + slug;
+      const c = cache.get(k);
+      if (c?.link) return c.link;
+      if (c?.falhaAte && c.falhaAte > agora()) return original;
+      let p = emVoo.get(k);
+      if (!p) {
+        const ref = String(info.ref).replace(/[^A-Za-z0-9]/g, '');
+        p = (async () => {
+          try {
+            const v = await gerar(info.origem, [ref, 'n' + slug]);
+            if (v && typeof v === 'string' && /^https?:\/\//i.test(v)) { guardar(k, { link: v }); return v; }
+            guardar(k, { falhaAte: agora() + negativoMs });
+            return null;
+          } catch (e) {
+            guardar(k, { falhaAte: agora() + negativoMs });
+            console.warn('[SHOPEE] variante do nicho ' + slug + ' falhou (segue o link original):', e.message);
+            return null;
+          } finally { emVoo.delete(k); }
+        })();
+        emVoo.set(k, p);
+      }
+      let timer;
+      const limite = new Promise(r => { timer = setTimeout(() => r(null), limiteMs); });
+      const v = await Promise.race([p, limite]).finally(() => clearTimeout(timer));
+      return v || original;
+    } catch (e) {
+      console.warn('[SHOPEE] variante do nicho falhou (segue o link original):', e.message);
+      return original;
+    }
+  };
+}
+
+/** linkCurto da oferta -> variante com subIds [ref, 'n' + nicho]; falha = linkCurto. */
+export const linkShopeeDoNicho = criarResolvedorNichoShopee({
+  gerar: (origem, subIds) => gerarLinkAfiliado(origem, subIds),
+  origemDe: (l) => _origemDoLink.get(l) || null,
+  ativo: subIdNichoAtivo,
+});
 
 export function formatarOfertaShopee(p, opcoes = {}) {
   const tpl  = opcoes.template || templateDaLoja('Shopee');

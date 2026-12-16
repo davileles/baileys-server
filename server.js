@@ -245,7 +245,8 @@ import { iniciarAvisosPreco, carregarAvisosPreco, observarMensagemAvisos, previa
          acaoEquivalente, trabalhoOutrasLojas, conferirPrecoCardAviso, mensagensDoPedido,
          enviarMensagemOperador, encerrarAtendimento, numeroDosAvisos, retomarBuscaMlAposVerificacao, rotearTico } from './avisos-preco.js';
 // ── LINKS RASTREADOS (ir.ticapromos.com.br/<loja>/<codigo>-<grupo>) ──────────
-import { rastrearParaGrupo, resolverCodigo, estadoRastreio, gruposDosEnviosDoDia } from './links-rastreio.js';
+import { rastrearParaGrupo, resolverCodigo, estadoRastreio, gruposDosEnviosDoDia,
+         linkPrincipalDaMensagem, ehLinkFixo } from './links-rastreio.js';
 
 // Espalha os prazos da config para os modulos que os usam. Chamado no boot e
 // depois de cada gravacao, para valer sem redeploy.
@@ -260,7 +261,7 @@ import {
   processarTextoShopee, ehLinkShopee, extrairIdsShopee, buscarProdutoShopee,
   normalizarShopee, credenciaisShopeeOk, montarOfertasShopeeVitrine,
   validarAtribuicao, resolverEncurtadorShopee, chamarShopee, formatarOfertaShopee,
-  descontoCupomResgate,
+  descontoCupomResgate, linkShopeeDoNicho, subIdNichoAtivo,
 } from './radar-shopee.js';
 
 // ── RADAR MERCADO LIVRE ───────────────────────────────────────────────────────
@@ -5512,11 +5513,67 @@ async function comLinksRastreados(texto, preview, jid, ctx = {}) {
     if (!ehGrupoTsp(jid)) return { texto, preview };
     const t = tenantContexto();
     if (t && t !== 'tsp') return { texto, preview };
-    const r = await rastrearParaGrupo(texto, preview, { ...ctx, jid, nomeGrupo: NOMES_GRUPOS.get(jid) || '' });
+    const ctxR = { ...ctx, jid, nomeGrupo: NOMES_GRUPOS.get(jid) || '' };
+    // Shopee: o link principal vira a variante com o nicho do grupo no sub_id
+    // ANTES do rastreio gravar o destino. Falha/demora = segue o original.
+    const sh = await comShopeeDoNicho(texto, preview, jid, ctxR);
+    if (sh) { texto = sh.texto; preview = sh.preview; ctxR.linkPrincipal = sh.linkPrincipal; }
+    const r = await rastrearParaGrupo(texto, preview, ctxR);
     return { texto: r.texto, preview: r.preview };
   } catch (e) {
     console.warn('[RASTREIO] ' + jid + ': ' + e.message);
     return { texto, preview };
+  }
+}
+
+// ── SUB_ID DA SHOPEE COM O NICHO DO GRUPO (16/12/2026) ──────────────────────
+// Nicho do grupo de destino em slug fixo para o sub_id e para os relatorios:
+// geral | bebidas | ferramentas | babykids. Mesma precedencia do censoNichos()
+// (cupons vence, depois trilha de categoria, depois trilha geral); grupo de
+// cupons e qualquer outro sem nicho especifico = geral. A trilha de categoria
+// cai no slug pelas mesmas palavras-chave de NICHO_PALAVRAS.
+const SLUG_NICHO_SUBID = [
+  ['bebidas', ['bebida']],
+  ['ferramentas', ['ferrament']],
+  ['babykids', ['infantil', 'bebe', 'baby', 'kids', 'crianca']],
+];
+function slugNichoDoGrupo(jid) {
+  try {
+    const n = censoNichos().find(x => (x.jids || []).includes(jid));
+    if (!n || n.geral || n.id === '_cupons') return 'geral';
+    const txt = _normPalavraNicho((n.nome || '') + ' ' + (n.id || ''));
+    for (const [slug, chaves] of SLUG_NICHO_SUBID) if (chaves.some(c => txt.includes(c))) return slug;
+  } catch (e) {
+    console.warn('[SHOPEE] nicho do grupo ' + jid + ' nao classificado (geral):', e.message);
+  }
+  return 'geral';
+}
+
+// Troca o link principal da Shopee pela variante do nicho, no texto e no card
+// (mesma variante nos dois). null = nada a trocar. Nunca lanca; link fixo
+// (resgate de cupom, prefixo z no rastreio) e link de outra loja ficam intactos.
+async function comShopeeDoNicho(texto, preview, jid, ctx) {
+  try {
+    if (!subIdNichoAtivo() || !texto) return null;
+    const principal = linkPrincipalDaMensagem(texto, preview, ctx);
+    if (!principal || !ehLinkShopee(principal) || ehLinkFixo(principal)) return null;
+    const variante = await linkShopeeDoNicho(principal, slugNichoDoGrupo(jid));
+    if (!variante || variante === principal) return null;
+    const novo = String(texto).replace(/https?:\/\/[^\s`"'<>]+/g, (u) => {
+      const m = u.match(/[).,;!?*_~]+$/);
+      const limpa = m ? u.slice(0, -m[0].length) : u;
+      return limpa === principal ? variante + (m ? m[0] : '') : u;
+    });
+    let lp = preview;
+    if (preview && (preview['matched-text'] === principal || preview['canonical-url'] === principal)) {
+      lp = { ...preview };
+      if (lp['matched-text'] === principal) lp['matched-text'] = variante;
+      if (lp['canonical-url'] === principal) lp['canonical-url'] = variante;
+    }
+    return { texto: novo, preview: lp, linkPrincipal: variante };
+  } catch (e) {
+    console.warn('[SHOPEE] sub_id por nicho em ' + jid + ' falhou (segue o link original):', e.message);
+    return null;
   }
 }
 

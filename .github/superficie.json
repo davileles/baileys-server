@@ -5,6 +5,8 @@
       "minLinhas": 7880,
       "obrigatorio": [
         "function cadastrarCupomConfirmadoNaPagina(",
+        "async function comShopeeDoNicho(",
+        "function slugNichoDoGrupo(",
         "app.get('/mkt/notas'",
         "app.post('/mkt/notas/config'",
         "app.get('/mkt/meta-nicho'",
@@ -430,7 +432,10 @@
         "export function ehLinkShopee",
         "export function formatarOfertaShopee",
         "export function normalizarShopee",
-        "export async function buscarShopeePorTermo("
+        "export async function buscarShopeePorTermo(",
+        "export const linkShopeeDoNicho",
+        "export function criarResolvedorNichoShopee(",
+        "export function registrarOrigemShopee("
       ]
     },
     "radar-magalu.js": {
@@ -526,7 +531,9 @@
         "export function estadoRastreio",
         "export function rastreioAtivo",
         "export function slugLoja",
-        "export function sufixoDoGrupo"
+        "export function sufixoDoGrupo",
+        "export function linkPrincipalDaMensagem(",
+        "export function ehLinkFixo("
       ]
     },
     "categorizador.js": {

@@ -223,6 +223,33 @@ function metaDoContexto(ctx) {
 const RE_URL = /https?:\/\/[^\s`"'<>]+/g;
 
 /**
+ * Link principal da mensagem: o declarado pela oferta/cupom/preview (ou
+ * ctx.linkPrincipal, quando quem chama ja trocou o link no texto), se estiver
+ * mesmo na mensagem; senao o primeiro link de loja. null se nao houver.
+ */
+export function linkPrincipalDaMensagem(texto, preview, ctx = {}) {
+  const urls = String(texto || '').match(RE_URL);
+  if (!urls) return null;
+  const rastreaveis = [];
+  for (const u of urls) {
+    const limpa = u.replace(/[).,;!?*_~]+$/, '');
+    try {
+      const x = new URL(limpa);
+      if ((x.protocol === 'https:' || x.protocol === 'http:') && !HOST_NAO_RASTREAR.test(x.hostname)) rastreaveis.push(limpa);
+    } catch { /* ignora */ }
+  }
+  const dd = ctx.oferta?.dadosExtraidos || ctx.dados || {};
+  const declarados = [ctx.linkPrincipal, dd.link, ctx.oferta?.link, preview?.['matched-text'], preview?.['canonical-url']]
+    .filter(Boolean).map(chaveCaminho);
+  return rastreaveis.find(u => declarados.includes(chaveCaminho(u))) || rastreaveis[0] || null;
+}
+
+/** true se a URL ja esta cadastrada como link fixo (resgate de cupom etc.). */
+export function ehLinkFixo(url) {
+  try { return !!fixos().porChave[chaveFixo(String(url || ''))]; } catch { return false; }
+}
+
+/**
  * Troca os links de loja de UMA mensagem ja preparada para UM grupo (depois do
  * comTagDoGrupo, para o destino guardar a tag de afiliado daquele grupo).
  *
@@ -246,20 +273,7 @@ export async function rastrearParaGrupo(texto, preview, ctx = {}) {
     const trocas = new Map();
     let mudou = false, n = 0, fixosMudou = false;
 
-    // Link principal: o declarado pela oferta/cupom/preview, se estiver mesmo na
-    // mensagem; senao o primeiro link de loja.
-    const rastreaveis = [];
-    for (const u of urls) {
-      const limpa = u.replace(/[).,;!?*_~]+$/, '');
-      try {
-        const x = new URL(limpa);
-        if ((x.protocol === 'https:' || x.protocol === 'http:') && !HOST_NAO_RASTREAR.test(x.hostname)) rastreaveis.push(limpa);
-      } catch { /* ignora */ }
-    }
-    const dd = ctx.oferta?.dadosExtraidos || ctx.dados || {};
-    const declarados = [dd.link, ctx.oferta?.link, preview?.['matched-text'], preview?.['canonical-url']]
-      .filter(Boolean).map(chaveCaminho);
-    const principal = rastreaveis.find(u => declarados.includes(chaveCaminho(u))) || rastreaveis[0] || null;
+    const principal = linkPrincipalDaMensagem(texto, preview, ctx);
     const F = fixos();
 
     const novo = String(texto).replace(RE_URL, (u) => {
