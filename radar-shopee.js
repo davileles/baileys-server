@@ -431,12 +431,29 @@ export function registrarOrigemShopee(linkCurto, origem, ref) {
 export function criarResolvedorNichoShopee({
   gerar, origemDe, ativo = () => true, agora = () => Date.now(),
   limiteMs = 4000, negativoMs = 10 * 60 * 1000, max = 3000,
+  log = (m) => console.log(m),
 } = {}) {
   const cache = new Map();   // chave -> { link } | { falhaAte }
   const emVoo = new Map();   // chave -> Promise<string|null>
+  const avisados = new Map(); // chave|motivo -> ate quando nao repetir o log
+  const AVISO_MS = 10 * 60 * 1000;
+  const TEMPO_ESGOTADO = Symbol('tempo');
   const guardar = (k, v) => {
     cache.delete(k); cache.set(k, v);
     while (cache.size > max) cache.delete(cache.keys().next().value);
+  };
+  // Uma linha por motivo (no maximo uma vez por chave+motivo a cada 10 min),
+  // para os logs dizerem por que o link original foi mantido. So link curto e
+  // slug: nada de telefone, token ou credencial. Nunca lanca.
+  const avisar = (chave, motivo, linkCurto, slug) => {
+    try {
+      const ak = chave + '|' + motivo;
+      const ate = avisados.get(ak);
+      if (ate && ate > agora()) return;
+      avisados.delete(ak); avisados.set(ak, agora() + AVISO_MS);
+      while (avisados.size > max) avisados.delete(avisados.keys().next().value);
+      log('[SHOPEE] nicho: link original mantido (' + motivo + ') ' + linkCurto + ' -> ' + slug);
+    } catch { /* log nunca derruba o envio */ }
   };
   return async function resolver(linkCurto, nicho) {
     const original = linkCurto;
@@ -447,20 +464,26 @@ export function criarResolvedorNichoShopee({
       let host;
       try { host = new URL(String(linkCurto)).hostname; } catch { return original; }
       if (!RE_HOST_SHOPEE.test(host)) return original;
-      const info = origemDe(String(linkCurto));
-      if (!info || !info.origem || !info.ref) return original;
       const k = String(linkCurto) + '|' + slug;
+      const info = origemDe(String(linkCurto));
+      if (!info || !info.origem || !info.ref) { avisar(k, 'sem origem no mapa', linkCurto, slug); return original; }
       const c = cache.get(k);
       if (c?.link) return c.link;
-      if (c?.falhaAte && c.falhaAte > agora()) return original;
+      if (c?.falhaAte && c.falhaAte > agora()) { avisar(k, 'falha recente, nova tentativa depois', linkCurto, slug); return original; }
       let p = emVoo.get(k);
       if (!p) {
         const ref = String(info.ref).replace(/[^A-Za-z0-9]/g, '');
         p = (async () => {
           try {
             const v = await gerar(info.origem, [ref, 'n' + slug]);
-            if (v && typeof v === 'string' && /^https?:\/\//i.test(v)) { guardar(k, { link: v }); return v; }
+            if (v && typeof v === 'string' && /^https?:\/\//i.test(v)) {
+              guardar(k, { link: v });
+              if (v === String(linkCurto)) avisar(k, 'API devolveu o mesmo link', linkCurto, slug);
+              else { try { log('[SHOPEE] nicho: variante ' + slug + ' gerada para ' + linkCurto); } catch { /* idem */ } }
+              return v;
+            }
             guardar(k, { falhaAte: agora() + negativoMs });
+            avisar(k, 'API devolveu vazio', linkCurto, slug);
             return null;
           } catch (e) {
             guardar(k, { falhaAte: agora() + negativoMs });
@@ -471,8 +494,9 @@ export function criarResolvedorNichoShopee({
         emVoo.set(k, p);
       }
       let timer;
-      const limite = new Promise(r => { timer = setTimeout(() => r(null), limiteMs); });
+      const limite = new Promise(r => { timer = setTimeout(() => r(TEMPO_ESGOTADO), limiteMs); });
       const v = await Promise.race([p, limite]).finally(() => clearTimeout(timer));
+      if (v === TEMPO_ESGOTADO) { avisar(k, 'demorou mais que ' + limiteMs + ' ms', linkCurto, slug); return original; }
       return v || original;
     } catch (e) {
       console.warn('[SHOPEE] variante do nicho falhou (segue o link original):', e.message);
