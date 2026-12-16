@@ -49,6 +49,22 @@ const CFG_TSP_PADRAO = {
     shopee_com:   'https://s.shopee.com.br/30kdYeLY0W',   // oferta com codigo
     magalu:       'https://magazineluiza.onelink.me/589508454/3jdc7bbv',
     zedelivery:   'https://ze.onelink.me/qZhP/p8z09c1x',
+    // TAG AMAZON POR NICHO DO GRUPO DE DESTINO (16/12/2026).
+    //
+    // IDs de rastreamento da PROPRIA conta, criados em 16/12/2026 para medir a
+    // comissao por nicho: a venda continua na mesma conta, so o ID muda. Terceira
+    // opcao de tagAmazonDoGrupo, depois do mapa por JID e da regra por nome. O
+    // nicho do grupo vem do resolvedor registrado pelo server (so grupo do TSP).
+    // Chaves fixas: geral | bebidas | ferramentas | babykids. String vazia
+    // desliga aquele nicho; chave ausente ou tag invalida volta a este padrao.
+    // Desligar tudo sem deploy: env AMAZON_TAG_NICHO=0.
+    tagsPorNicho: {
+      // IDs confirmados pelo dono em 16/12/2026
+      geral:       'geraltc-20',
+      bebidas:     'bebidastc-20',
+      ferramentas: 'ferramentastc-20',
+      babykids:    'babykidstc-20',
+    },
   },
   // TAG DE AFILIADO AMAZON POR GRUPO DE DESTINO.
   //
@@ -238,6 +254,11 @@ function estruturar(bruto, tenantId = TENANT_RAIZ) {
   out.afiliados.linksPorGrupo = normalizarLinksPorGrupo(out.afiliados.linksPorGrupo);
   out.afiliados.linksLiteraisPorGrupo = normalizarLiteraisPorGrupo(out.afiliados.linksLiteraisPorGrupo);
   out.afiliados.regrasPorNome = normalizarRegrasPorNome(out.afiliados.regrasPorNome);
+  // Config gravada sem a chave (caso de producao em 16/12/2026) recebe o
+  // padrao pelo merge acima; o normalizador completa chave a chave. Operador
+  // novo (tenant != raiz) nasce sem tag por nicho.
+  out.afiliados.tagsPorNicho = normalizarTagsPorNicho(out.afiliados.tagsPorNicho,
+    tenantId === TENANT_RAIZ ? CFG_TSP_PADRAO.afiliados.tagsPorNicho : {});
   // Credencial nao preenchida fica string vazia, nunca undefined: o painel
   // precisa distinguir "nao configurado" de "campo inexistente".
   for (const k of Object.keys(CFG_TSP_PADRAO.credenciais)) {
@@ -271,6 +292,30 @@ function normalizarTagsPorGrupo(bruto) {
       continue;
     }
     out[j] = t;
+  }
+  return out;
+}
+
+// Nichos aceitos em tagsPorNicho: os mesmos slugs do sub_id da Shopee
+// (slugNichoDoGrupo no server). Chave desconhecida e descartada.
+const NICHOS_TAG = ['geral', 'bebidas', 'ferramentas', 'babykids'];
+
+// Para cada nicho: string vazia explicita = desligado (''); tag valida = ela;
+// ausente, nao-string ou fora do formato da Amazon = padrao do operador.
+function normalizarTagsPorNicho(bruto, padrao = {}) {
+  const o = (bruto && typeof bruto === 'object' && !Array.isArray(bruto)) ? bruto : {};
+  const out = {};
+  for (const n of NICHOS_TAG) {
+    const pad = String(padrao[n] || '');
+    if (!Object.prototype.hasOwnProperty.call(o, n) || typeof o[n] !== 'string') { out[n] = pad; continue; }
+    const t = o[n].trim();
+    if (!t) { out[n] = ''; continue; }
+    if (!RE_TAG_AFILIADO.test(t)) {
+      console.log('[CFG-TSP] Tag por nicho ignorada (formato invalido): ' + n + ' -> ' + t);
+      out[n] = pad;
+      continue;
+    }
+    out[n] = t;
   }
   return out;
 }
@@ -452,6 +497,7 @@ export function configTsp(tenantId) { return obter(tenantId); }
 // URL da gravacao.
 const CHAVES_ESTRUTURADAS_AFILIADOS = new Set([
   'tagsPorGrupo', 'linksPorGrupo', 'linksLiteraisPorGrupo', 'regrasPorNome',
+  'tagsPorNicho',
 ]);
 
 // Dois formatos de JID de grupo convivem no WhatsApp: o atual, so digitos
@@ -576,6 +622,28 @@ function nomeDe(jid) {
   try { return String(_nomeDoGrupo(jid) || ''); } catch (e) { return ''; }
 }
 
+// Nicho do grupo (geral | bebidas | ferramentas | babykids), tambem injetado
+// pelo server no boot. O resolvedor devolve null para grupo que nao e do TSP:
+// grupo do CDV e conversa avulsa nunca recebem tag de nicho.
+let _nichoDoGrupo = null;
+export function registrarResolvedorDeNicho(fn) {
+  _nichoDoGrupo = (typeof fn === 'function') ? fn : null;
+}
+function nichoDe(jid) {
+  if (!_nichoDoGrupo) return null;
+  try { return _nichoDoGrupo(jid) || null; } catch (e) { return null; }
+}
+
+/** Tag do nicho do grupo (so operacao padrao), ou null. */
+function tagDoNicho(jid, tenantId) {
+  if (String(process.env.AMAZON_TAG_NICHO ?? '').trim() === '0') return null;
+  if (resolver(tenantId) !== TENANT_RAIZ) return null;
+  const nicho = nichoDe(jid);
+  if (!nicho) return null;
+  const mapa = obter(tenantId).afiliados.tagsPorNicho || {};
+  return Object.prototype.hasOwnProperty.call(mapa, nicho) ? (mapa[nicho] || null) : null;
+}
+
 /** Primeira regra por nome que casa com o prefixo do grupo, ou null. */
 function regraDoNome(jid, tenantId) {
   const nome = chaveNome(nomeDe(jid));
@@ -588,7 +656,8 @@ function regraDoNome(jid, tenantId) {
 
 /**
  * Tag de afiliado Amazon do grupo, ou null.
- * Ordem: mapa por JID (excecao pontual) > regra por prefixo de nome.
+ * Ordem: mapa por JID (excecao pontual) > regra por prefixo de nome >
+ * tag do nicho do grupo (tagsPorNicho, so grupo do TSP na operacao padrao).
  */
 export function tagAmazonDoGrupo(jid, tenantId) {
   const j = String(jid || '').trim();
@@ -597,7 +666,8 @@ export function tagAmazonDoGrupo(jid, tenantId) {
     const porJid = obter(tenantId).afiliados.tagsPorGrupo[j];
     if (porJid) return porJid;
     const regra = regraDoNome(j, tenantId);
-    return regra?.tag || null;
+    if (regra?.tag) return regra.tag;
+    return tagDoNicho(j, tenantId);
   } catch (e) { return null; }
 }
 /**

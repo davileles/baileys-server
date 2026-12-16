@@ -149,7 +149,7 @@ import {
 import {
   carregarConfigTsp, configTsp, salvarConfigTsp,
   linksTsp,
-  registrarResolvedorDeNome,
+  registrarResolvedorDeNome, registrarResolvedorDeNicho,
   gruposTspCupons, grupoOperadorTsp, tgIgnoradosConfig, contaLeitoraTsp,
   estadoCredenciais, aplicarCredenciais,
   modoAutoEnvioCupom, modoAutoEnvioOferta, origemAutoEnvio,
@@ -9335,6 +9335,14 @@ function anotarCriacaoGrupo(g) {
 // precisam do nome do grupo, que so existe aqui. Registrado uma vez: o mapa e
 // mutavel, entao a config sempre le o cache mais recente.
 registrarResolvedorDeNome((jid) => NOMES_GRUPOS.get(jid) || '');
+// Tag Amazon por nicho (config_tsp.afiliados.tagsPorNicho, 16/12/2026): so grupo
+// do TSP e so na operacao padrao; qualquer outro destino (CDV, avulso, outro
+// operador) devolve null e o link segue com a tag que ja tinha.
+registrarResolvedorDeNicho((jid) => {
+  const t = tenantContexto();
+  if (t && t !== 'tsp') return null;
+  return ehGrupoTsp(jid) ? slugNichoDoGrupo(jid) : null;
+});
 
 // Cache alimentado por TODAS as contas leitoras, nao so pela principal: com
 // leitura separada, um grupo pode ser visto apenas pela secundaria, e sem isto

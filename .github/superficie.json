@@ -465,7 +465,8 @@
         "export function rodapeCupom",
         "export function rodapeOferta",
         "export function salvarConfigTsp",
-        "export function tgIgnoradosConfig"
+        "export function tgIgnoradosConfig",
+        "export function registrarResolvedorDeNicho"
       ]
     },
     "sync-github.js": {
