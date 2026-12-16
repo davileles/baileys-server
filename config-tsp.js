@@ -55,8 +55,9 @@ const CFG_TSP_PADRAO = {
     // comissao por nicho: a venda continua na mesma conta, so o ID muda. Terceira
     // opcao de tagAmazonDoGrupo, depois do mapa por JID e da regra por nome. O
     // nicho do grupo vem do resolvedor registrado pelo server (so grupo do TSP).
-    // Chaves fixas: geral | bebidas | ferramentas | babykids. String vazia
-    // desliga aquele nicho; chave ausente ou tag invalida volta a este padrao.
+    // Chaves fixas: geral | bebidas | ferramentas | babykids | cupons (grupo
+    // so-cupons). String vazia desliga aquele nicho; chave ausente ou tag
+    // invalida volta a este padrao.
     // Desligar tudo sem deploy: env AMAZON_TAG_NICHO=0.
     tagsPorNicho: {
       // IDs confirmados pelo dono em 16/12/2026
@@ -64,6 +65,25 @@ const CFG_TSP_PADRAO = {
       bebidas:     'bebidastc-20',
       ferramentas: 'ferramentastc-20',
       babykids:    'babykidstc-20',
+      cupons:      'socuponstc-20',
+    },
+    // LINK CURTO DE RESGATE DE CUPOM POR NICHO DO GRUPO (16/12/2026).
+    //
+    // Os links de `afiliados` acima sao ENCURTADOS: a tag mora do outro lado do
+    // redirect e a troca de tag nao os alcanca. O dono criou um link curto de
+    // resgate de cupom da Amazon para cada ID de tagsPorNicho; no envio, o link
+    // global e trocado literalmente pelo do nicho do grupo (trocasDeLinkDoGrupo).
+    // Opcao de MENOR prioridade: regra por nome e linksPorGrupo vencem, loja a
+    // loja. Mesmas chaves de tagsPorNicho; lojas = as de `afiliados`; so https.
+    // Objeto vazio desliga aquele nicho; chave ausente ou sem link valido volta
+    // a este padrao. So operacao padrao; AMAZON_TAG_NICHO=0 desliga tambem.
+    linksPorNicho: {
+      // Links confirmados pelo dono em 16/12/2026
+      geral:       { amazon: 'https://link.amazon/B06o4Bpdf' },
+      bebidas:     { amazon: 'https://link.amazon/B013ISoOr' },
+      ferramentas: { amazon: 'https://link.amazon/B09evQYbD' },
+      babykids:    { amazon: 'https://link.amazon/B07Kzxj2w' },
+      cupons:      { amazon: 'https://link.amazon/B09q3TSIy' },
     },
   },
   // TAG DE AFILIADO AMAZON POR GRUPO DE DESTINO.
@@ -259,6 +279,8 @@ function estruturar(bruto, tenantId = TENANT_RAIZ) {
   // novo (tenant != raiz) nasce sem tag por nicho.
   out.afiliados.tagsPorNicho = normalizarTagsPorNicho(out.afiliados.tagsPorNicho,
     tenantId === TENANT_RAIZ ? CFG_TSP_PADRAO.afiliados.tagsPorNicho : {});
+  out.afiliados.linksPorNicho = normalizarLinksPorNicho(out.afiliados.linksPorNicho,
+    tenantId === TENANT_RAIZ ? CFG_TSP_PADRAO.afiliados.linksPorNicho : {});
   // Credencial nao preenchida fica string vazia, nunca undefined: o painel
   // precisa distinguir "nao configurado" de "campo inexistente".
   for (const k of Object.keys(CFG_TSP_PADRAO.credenciais)) {
@@ -298,7 +320,7 @@ function normalizarTagsPorGrupo(bruto) {
 
 // Nichos aceitos em tagsPorNicho: os mesmos slugs do sub_id da Shopee
 // (slugNichoDoGrupo no server). Chave desconhecida e descartada.
-const NICHOS_TAG = ['geral', 'bebidas', 'ferramentas', 'babykids'];
+const NICHOS_TAG = ['geral', 'bebidas', 'ferramentas', 'babykids', 'cupons'];
 
 // Para cada nicho: string vazia explicita = desligado (''); tag valida = ela;
 // ausente, nao-string ou fora do formato da Amazon = padrao do operador.
@@ -324,6 +346,33 @@ function normalizarTagsPorNicho(bruto, padrao = {}) {
 // Uma chave desconhecida seria um override que nunca casa com nada, e um erro
 // de digitacao passaria despercebido ate alguem conferir o relatorio.
 const LOJAS_AFILIADO = ['amazon', 'mercadolivre', 'shopee_sem', 'shopee_com', 'magalu', 'zedelivery'];
+
+// Para cada nicho: objeto vazio explicito = desligado ({}); objeto com ao menos
+// um link valido (loja de LOJAS_AFILIADO, URL https) = esses links; ausente,
+// nao-objeto ou sem nenhum link valido = padrao do operador.
+function normalizarLinksPorNicho(bruto, padrao = {}) {
+  const o = (bruto && typeof bruto === 'object' && !Array.isArray(bruto)) ? bruto : {};
+  const out = {};
+  for (const n of NICHOS_TAG) {
+    const pad = (padrao[n] && typeof padrao[n] === 'object') ? { ...padrao[n] } : {};
+    const m = Object.prototype.hasOwnProperty.call(o, n) ? o[n] : undefined;
+    if (!m || typeof m !== 'object' || Array.isArray(m)) { out[n] = pad; continue; }
+    if (!Object.keys(m).length) { out[n] = {}; continue; }
+    const limpo = {};
+    for (const [loja, url] of Object.entries(m)) {
+      const l = String(loja || '').trim().toLowerCase();
+      const u = String(url || '').trim();
+      if (!l || !u) continue;
+      if (!LOJAS_AFILIADO.includes(l) || !/^https:\/\//i.test(u)) {
+        console.log('[CFG-TSP] Link por nicho ignorado (loja desconhecida ou nao e https): ' + n + ' -> ' + l);
+        continue;
+      }
+      limpo[l] = u;
+    }
+    out[n] = Object.keys(limpo).length ? limpo : pad;
+  }
+  return out;
+}
 
 function normalizarLinksPorGrupo(bruto) {
   const o = (bruto && typeof bruto === 'object' && !Array.isArray(bruto)) ? bruto : {};
@@ -497,7 +546,7 @@ export function configTsp(tenantId) { return obter(tenantId); }
 // URL da gravacao.
 const CHAVES_ESTRUTURADAS_AFILIADOS = new Set([
   'tagsPorGrupo', 'linksPorGrupo', 'linksLiteraisPorGrupo', 'regrasPorNome',
-  'tagsPorNicho',
+  'tagsPorNicho', 'linksPorNicho',
 ]);
 
 // Dois formatos de JID de grupo convivem no WhatsApp: o atual, so digitos
@@ -622,7 +671,7 @@ function nomeDe(jid) {
   try { return String(_nomeDoGrupo(jid) || ''); } catch (e) { return ''; }
 }
 
-// Nicho do grupo (geral | bebidas | ferramentas | babykids), tambem injetado
+// Nicho do grupo (geral | bebidas | ferramentas | babykids | cupons), tambem injetado
 // pelo server no boot. O resolvedor devolve null para grupo que nao e do TSP:
 // grupo do CDV e conversa avulsa nunca recebem tag de nicho.
 let _nichoDoGrupo = null;
@@ -634,14 +683,28 @@ function nichoDe(jid) {
   try { return _nichoDoGrupo(jid) || null; } catch (e) { return null; }
 }
 
-/** Tag do nicho do grupo (so operacao padrao), ou null. */
-function tagDoNicho(jid, tenantId) {
+/** Nicho do grupo para tag/link por nicho: so operacao padrao, null se desligado. */
+function nichoAtivoDe(jid, tenantId) {
   if (String(process.env.AMAZON_TAG_NICHO ?? '').trim() === '0') return null;
   if (resolver(tenantId) !== TENANT_RAIZ) return null;
-  const nicho = nichoDe(jid);
+  return nichoDe(jid);
+}
+
+/** Tag do nicho do grupo (so operacao padrao), ou null. */
+function tagDoNicho(jid, tenantId) {
+  const nicho = nichoAtivoDe(jid, tenantId);
   if (!nicho) return null;
   const mapa = obter(tenantId).afiliados.tagsPorNicho || {};
   return Object.prototype.hasOwnProperty.call(mapa, nicho) ? (mapa[nicho] || null) : null;
+}
+
+/** Links do nicho do grupo ({ loja: url }), mesmas condicoes de tagDoNicho. */
+function linksDoNicho(jid, tenantId) {
+  const nicho = nichoAtivoDe(jid, tenantId);
+  if (!nicho) return {};
+  const mapa = obter(tenantId).afiliados.linksPorNicho || {};
+  const m = Object.prototype.hasOwnProperty.call(mapa, nicho) ? mapa[nicho] : null;
+  return (m && typeof m === 'object') ? m : {};
 }
 
 /** Primeira regra por nome que casa com o prefixo do grupo, ou null. */
@@ -674,6 +737,8 @@ export function tagAmazonDoGrupo(jid, tenantId) {
  * Pares [linkGlobal, linkDoGrupo] para substituir no texto ao enviar para `jid`.
  * Cruza o override com os links globais aqui, e nao em quem chama, porque a
  * substituicao so faz sentido contra o link que REALMENTE foi renderizado.
+ * Prioridade por loja: mapa por JID > regra por nome > link do nicho do grupo
+ * (linksPorNicho, so grupo do TSP na operacao padrao).
  * Grupo sem override, ou override igual ao global, devolve lista vazia.
  */
 export function trocasDeLinkDoGrupo(jid, tenantId) {
@@ -684,7 +749,11 @@ export function trocasDeLinkDoGrupo(jid, tenantId) {
     const regra = regraDoNome(j, tenantId);
     // Mapa por JID sobrescreve a regra por nome, chave a chave: a excecao
     // pontual continua valendo mesmo para um grupo que casa no prefixo.
-    const over = { ...(regra?.links || {}), ...(cfg.afiliados.linksPorGrupo[j] || {}) };
+    const over = {
+      ...linksDoNicho(j, tenantId),
+      ...(regra?.links || {}),
+      ...(cfg.afiliados.linksPorGrupo[j] || {}),
+    };
     const literais = { ...(regra?.literais || {}), ...(cfg.afiliados.linksLiteraisPorGrupo[j] || {}) };
     if (!Object.keys(over).length && !Object.keys(literais).length) return [];
     const globais = cfg.afiliados;

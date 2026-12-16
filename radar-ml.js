@@ -1704,6 +1704,133 @@ async function chamarCreateLink(urls, tag) {
   return r.corpo.urls || [];
 }
 
+// ── ETIQUETA POR NICHO DO GRUPO (16/12/2026) ──────────────────────────────
+// O link curto (meli.la) sai uma vez por oferta, com a etiqueta da CATEGORIA do
+// produto. Na hora do envio a um grupo do TSP, linkMlDoNicho troca esse link
+// por uma variante gerada com a etiqueta do NICHO do grupo (grupogeral,
+// grupobebidas, grupoferramentas, grupobaby), para o painel de afiliados dizer
+// de qual grupo veio a venda. O grupo so-cupons nao tem etiqueta: link original.
+// A URL de origem vem do mapa meli.la -> {origem}, preenchido dentro de
+// gerarLinksAfiliadoMl (cobre todos os chamadores; so link de produto). Fica em
+// memoria: link gerado antes de um deploy sai com o link original.
+// Regras duras: nunca derruba nem atrasa o envio. Link fora do mapa, nicho sem
+// etiqueta, erro (inclusive 109) ou demora acima de 4 s = link ORIGINAL — nunca
+// a tag da conta, para nao perder a etiqueta de categoria que o original tem.
+// Disjuntor: 5 falhas seguidas pausam novas chamadas por 30 min (createLink e
+// pagina logada; nao pressionar se o ML comecar a recusar). Desliga sem deploy
+// com ML_TAG_NICHO=0.
+export const ETIQUETAS_ML_NICHO = {
+  geral: 'grupogeral', bebidas: 'grupobebidas', ferramentas: 'grupoferramentas', babykids: 'grupobaby',
+};
+const RE_HOST_ML_NICHO = /(^|\.)meli\.la$|(^|\.)mercadolivre\.com(\.br)?$/i;
+const ORIGENS_ML_MAX = 3000;
+const _origemDoLinkMl = new Map();   // linkCurto -> { origem }
+
+export function tagNichoMlAtivo() {
+  return String(process.env.ML_TAG_NICHO ?? '1').trim() !== '0';
+}
+
+export function registrarOrigemMl(linkCurto, origem) {
+  if (!linkCurto || !origem) return;
+  if (!/^https?:\/\//i.test(String(origem)) || !idProdutoMl(origem)) return;   // so link de produto
+  const k = String(linkCurto);
+  _origemDoLinkMl.delete(k);
+  _origemDoLinkMl.set(k, { origem: String(origem) });
+  while (_origemDoLinkMl.size > ORIGENS_ML_MAX) _origemDoLinkMl.delete(_origemDoLinkMl.keys().next().value);
+}
+
+/**
+ * Fabrica do resolvedor (injetavel para teste). Devolve
+ * async (linkCurto, nicho) => link, que NUNCA lanca e sempre devolve um link:
+ * a variante do nicho quando der, senao o proprio linkCurto.
+ *   gerar(origem, etiqueta) -> Promise<string|null>   (createLink com a etiqueta)
+ *   origemDe(linkCurto)     -> {origem}|null
+ *   ativo()                 -> boolean                 (ML_TAG_NICHO)
+ */
+export function criarResolvedorNichoMl({
+  gerar, origemDe, ativo = () => true, agora = () => Date.now(),
+  limiteMs = 4000, negativoMs = 10 * 60 * 1000, max = 3000,
+  falhasMax = 5, pausaMs = 30 * 60 * 1000,
+} = {}) {
+  const cache = new Map();   // chave -> { link } | { falhaAte }
+  const emVoo = new Map();   // chave -> Promise<string|null>
+  let falhasSeguidas = 0, pausaAte = 0;
+  const guardar = (k, v) => {
+    cache.delete(k); cache.set(k, v);
+    while (cache.size > max) cache.delete(cache.keys().next().value);
+  };
+  const falhou = () => {
+    falhasSeguidas++;
+    if (falhasSeguidas >= falhasMax) {
+      falhasSeguidas = 0;
+      pausaAte = agora() + pausaMs;
+      console.warn('[ML] etiqueta por nicho: ' + falhasMax + ' falhas seguidas no createLink — pausada por '
+        + Math.round(pausaMs / 60000) + ' min (segue o link original)');
+    }
+  };
+  return async function resolver(linkCurto, nicho) {
+    const original = linkCurto;
+    try {
+      if (!linkCurto || !ativo()) return original;
+      const slug = String(nicho || '').toLowerCase();
+      const etiqueta = Object.prototype.hasOwnProperty.call(ETIQUETAS_ML_NICHO, slug) ? ETIQUETAS_ML_NICHO[slug] : null;
+      if (!etiqueta) return original;
+      let host;
+      try { host = new URL(String(linkCurto)).hostname; } catch { return original; }
+      if (!RE_HOST_ML_NICHO.test(host)) return original;
+      const info = origemDe(String(linkCurto));
+      if (!info || !info.origem) return original;
+      const k = String(linkCurto) + '|' + slug;
+      const c = cache.get(k);
+      if (c?.link) return c.link;
+      if (c?.falhaAte && c.falhaAte > agora()) return original;
+      let p = emVoo.get(k);
+      if (!p) {
+        if (pausaAte > agora()) return original;   // disjuntor aberto
+        p = (async () => {
+          try {
+            const v = await gerar(info.origem, etiqueta);
+            if (v && typeof v === 'string' && /^https?:\/\//i.test(v)) {
+              falhasSeguidas = 0;
+              guardar(k, { link: v });
+              return v;
+            }
+            guardar(k, { falhaAte: agora() + negativoMs });
+            falhou();
+            return null;
+          } catch (e) {
+            guardar(k, { falhaAte: agora() + negativoMs });
+            console.warn('[ML] variante do nicho ' + slug + ' falhou (segue o link original):', e.message);
+            falhou();
+            return null;
+          } finally { emVoo.delete(k); }
+        })();
+        emVoo.set(k, p);
+      }
+      let timer;
+      const limite = new Promise(r => { timer = setTimeout(() => r(null), limiteMs); });
+      const v = await Promise.race([p, limite]).finally(() => clearTimeout(timer));
+      return v || original;
+    } catch (e) {
+      console.warn('[ML] variante do nicho falhou (segue o link original):', e.message);
+      return original;
+    }
+  };
+}
+
+/** linkCurto da oferta -> variante com a etiqueta do nicho; falha = linkCurto. */
+export const linkMlDoNicho = criarResolvedorNichoMl({
+  gerar: async (origem, etiqueta) => {
+    const saida = await chamarCreateLink([origem], etiqueta);
+    const u = saida[0];
+    if (u?.created && u.short_url) return u.short_url;
+    // 109 (etiqueta inexistente), 111 (fora do programa) etc.: sem variante.
+    throw new Error(u ? (u.message || ('error_code ' + u.error_code)) : 'sem resposta do painel');
+  },
+  origemDe: (l) => _origemDoLinkMl.get(l) || null,
+  ativo: tagNichoMlAtivo,
+});
+
 /**
  * @param {string[]} urls
  * @param {object}  [opcoes]
@@ -1771,6 +1898,17 @@ export async function gerarLinksAfiliadoMl(urls, opcoes = {}) {
     // exata falharia em silencio, virando 'sem resposta do painel'.
     const id = idDeUrl(chave);
     if (id && !mapa.has(id)) mapa.set(id, valor);
+    // Origem do link curto, para a variante por nicho do grupo (linkMlDoNicho).
+    // Prefere a URL que NOS enviamos (pode ter pdp_filters=item_id:); o painel
+    // pode devolver a origin_url normalizada.
+    if (u.created && u.short_url) {
+      try {
+        const idP = idProdutoMl(chave);
+        const enviada = urls.includes(chave) ? chave
+          : (idP ? urls.find((x) => idProdutoMl(x) === idP) : null);
+        registrarOrigemMl(u.short_url, enviada || chave);
+      } catch (e) { /* registro e acessorio: nunca derruba a geracao */ }
+    }
   }
   return mapa;
 }

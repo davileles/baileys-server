@@ -6,6 +6,7 @@
       "obrigatorio": [
         "function cadastrarCupomConfirmadoNaPagina(",
         "async function comShopeeDoNicho(",
+        "async function comMlDoNicho(",
         "function slugNichoDoGrupo(",
         "app.get('/mkt/notas'",
         "app.post('/mkt/notas/config'",
@@ -376,6 +377,10 @@
       "minLinhas": 927,
       "obrigatorio": [
         "export function aprenderCupomCitadoMl",
+        "export function criarResolvedorNichoMl(",
+        "export const linkMlDoNicho",
+        "export function registrarOrigemMl(",
+        "export const ETIQUETAS_ML_NICHO",
         "export async function ativarCupomMl",
         "export async function avaliarOfertaCatalogoMl",
         "export async function buscarDadosProdutoMl",
@@ -466,7 +471,10 @@
         "export function rodapeOferta",
         "export function salvarConfigTsp",
         "export function tgIgnoradosConfig",
-        "export function registrarResolvedorDeNicho"
+        "export function registrarResolvedorDeNicho",
+        "export function trocasDeLinkDoGrupo",
+        "function normalizarLinksPorNicho(",
+        "function linksDoNicho("
       ]
     },
     "sync-github.js": {

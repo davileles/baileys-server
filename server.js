@@ -279,6 +279,7 @@ import {
   definirValidadeAntibotMs, estadoAntibotLogadoMl, coberturaApiMl, estadoSocialMl,
   formatarOfertaMl, amostrasCardSocialMl, paginaMlBloqueadaHtml,
   precoOfertaCatalogoMl, catalogoSemOfertaMl, idCatalogoMl,
+  linkMlDoNicho, tagNichoMlAtivo,
 } from './radar-ml.js';
 import { iniciarNotasShopee, estadoNotasShopee, tarefaParaExtensao, pedirRelatorio, receberRelatorio, salvarCertificado,
   salvarConfigCompartilhada as salvarConfigNotasShopee, sincronizarEmpresa as sincronizarEmpresaNotas, importarXmlEmitente, emitirMes as emitirMesNotasShopee, emitirTeste as emitirTesteNotasShopee,
@@ -5518,6 +5519,12 @@ async function comLinksRastreados(texto, preview, jid, ctx = {}) {
     // ANTES do rastreio gravar o destino. Falha/demora = segue o original.
     const sh = await comShopeeDoNicho(texto, preview, jid, ctxR);
     if (sh) { texto = sh.texto; preview = sh.preview; ctxR.linkPrincipal = sh.linkPrincipal; }
+    else {
+      // Mercado Livre: link principal vira a variante com a etiqueta do nicho
+      // do grupo. Um link principal e de uma loja so: so tenta se a Shopee nao trocou.
+      const ml = await comMlDoNicho(texto, preview, jid, ctxR);
+      if (ml) { texto = ml.texto; preview = ml.preview; ctxR.linkPrincipal = ml.linkPrincipal; }
+    }
     const r = await rastrearParaGrupo(texto, preview, ctxR);
     return { texto: r.texto, preview: r.preview };
   } catch (e) {
@@ -5528,10 +5535,11 @@ async function comLinksRastreados(texto, preview, jid, ctx = {}) {
 
 // ── SUB_ID DA SHOPEE COM O NICHO DO GRUPO (16/12/2026) ──────────────────────
 // Nicho do grupo de destino em slug fixo para o sub_id e para os relatorios:
-// geral | bebidas | ferramentas | babykids. Mesma precedencia do censoNichos()
-// (cupons vence, depois trilha de categoria, depois trilha geral); grupo de
-// cupons e qualquer outro sem nicho especifico = geral. A trilha de categoria
-// cai no slug pelas mesmas palavras-chave de NICHO_PALAVRAS.
+// geral | bebidas | ferramentas | babykids | cupons. Mesma precedencia do
+// censoNichos() (cupons vence, depois trilha de categoria, depois trilha geral);
+// grupo so-cupons = cupons (16/12/2026: ID e link de resgate proprios na Amazon);
+// qualquer outro sem nicho especifico = geral. A trilha de categoria cai no slug
+// pelas mesmas palavras-chave de NICHO_PALAVRAS.
 const SLUG_NICHO_SUBID = [
   ['bebidas', ['bebida']],
   ['ferramentas', ['ferrament']],
@@ -5540,7 +5548,8 @@ const SLUG_NICHO_SUBID = [
 function slugNichoDoGrupo(jid) {
   try {
     const n = censoNichos().find(x => (x.jids || []).includes(jid));
-    if (!n || n.geral || n.id === '_cupons') return 'geral';
+    if (n && n.id === '_cupons') return 'cupons';
+    if (!n || n.geral) return 'geral';
     const txt = _normPalavraNicho((n.nome || '') + ' ' + (n.id || ''));
     for (const [slug, chaves] of SLUG_NICHO_SUBID) if (chaves.some(c => txt.includes(c))) return slug;
   } catch (e) {
@@ -5573,6 +5582,37 @@ async function comShopeeDoNicho(texto, preview, jid, ctx) {
     return { texto: novo, preview: lp, linkPrincipal: variante };
   } catch (e) {
     console.warn('[SHOPEE] sub_id por nicho em ' + jid + ' falhou (segue o link original):', e.message);
+    return null;
+  }
+}
+
+// ── ETIQUETA DO ML COM O NICHO DO GRUPO (16/12/2026) ────────────────────────
+// Mesmo desenho do comShopeeDoNicho: troca o link principal do Mercado Livre
+// (meli.la da oferta) pela variante com a etiqueta do nicho do grupo
+// (grupogeral/grupobebidas/grupoferramentas/grupobaby), no texto e no card.
+// Grupo so-cupons nao tem etiqueta. null = nada a trocar. Nunca lanca; link
+// fixo e link de outra loja ficam intactos.
+async function comMlDoNicho(texto, preview, jid, ctx) {
+  try {
+    if (!tagNichoMlAtivo() || !texto) return null;
+    const principal = linkPrincipalDaMensagem(texto, preview, ctx);
+    if (!principal || !ehLinkMl(principal) || ehLinkFixo(principal)) return null;
+    const variante = await linkMlDoNicho(principal, slugNichoDoGrupo(jid));
+    if (!variante || variante === principal) return null;
+    const novo = String(texto).replace(/https?:\/\/[^\s`"'<>]+/g, (u) => {
+      const m = u.match(/[).,;!?*_~]+$/);
+      const limpa = m ? u.slice(0, -m[0].length) : u;
+      return limpa === principal ? variante + (m ? m[0] : '') : u;
+    });
+    let lp = preview;
+    if (preview && (preview['matched-text'] === principal || preview['canonical-url'] === principal)) {
+      lp = { ...preview };
+      if (lp['matched-text'] === principal) lp['matched-text'] = variante;
+      if (lp['canonical-url'] === principal) lp['canonical-url'] = variante;
+    }
+    return { texto: novo, preview: lp, linkPrincipal: variante };
+  } catch (e) {
+    console.warn('[ML] etiqueta por nicho em ' + jid + ' falhou (segue o link original):', e.message);
     return null;
   }
 }
@@ -9335,7 +9375,8 @@ function anotarCriacaoGrupo(g) {
 // precisam do nome do grupo, que so existe aqui. Registrado uma vez: o mapa e
 // mutavel, entao a config sempre le o cache mais recente.
 registrarResolvedorDeNome((jid) => NOMES_GRUPOS.get(jid) || '');
-// Tag Amazon por nicho (config_tsp.afiliados.tagsPorNicho, 16/12/2026): so grupo
+// Tag e link de resgate Amazon por nicho (config_tsp.afiliados.tagsPorNicho e
+// linksPorNicho, 16/12/2026): so grupo
 // do TSP e so na operacao padrao; qualquer outro destino (CDV, avulso, outro
 // operador) devolve null e o link segue com a tag que ja tinha.
 registrarResolvedorDeNicho((jid) => {
