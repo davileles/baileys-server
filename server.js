@@ -27810,6 +27810,15 @@ app.get('/grupos/membros/hoje', (req, res) => {
 // saem so cliques e entradas. Por conjunto de anuncio: /trafego/conjuntos.
 const TRAFEGO_CONFIRMA_MIN = Math.max(1, parseInt(process.env.TRAFEGO_CONFIRMA_MIN || '10', 10) || 10);
 const TRAFEGO_IMPOSTO_PCT  = Math.max(0, parseFloat(process.env.TRAFEGO_IMPOSTO_PCT || '0') || 0);
+// Rotas com dinheiro (gasto de anuncio, comissao, LTV) so para a operacao
+// principal logada: 401 sem sessao, 403 para outro operador. Devolve true se
+// pode seguir; senao ja respondeu. Desde 16/12/2026: /grupos/membros/trafego,
+// /trafego/conjuntos, /ltv e /financeiro/mensal.
+function exigeOperacaoPrincipal(req, res) {
+  if (!req.autenticado) { res.status(401).json({ ok: false, erro: 'Sessao invalida ou expirada — faca login novamente.' }); return false; }
+  if (req.tenantId !== TENANT_PADRAO) { res.status(403).json({ ok: false, erro: 'Visao so da operacao principal.' }); return false; }
+  return true;
+}
 function _csvLinhas(txt) {
   const linhas = []; let campo = '', linha = [], aspas = false;
   for (let i = 0; i < txt.length; i++) {
@@ -28068,6 +28077,7 @@ function agregarTrafegoPorConjunto({ cliques, evs, meta, agora, dias }) {
 
 // GET /grupos/membros/trafego?dias=30
 app.get('/grupos/membros/trafego', async (req, res) => {
+  if (!exigeOperacaoPrincipal(req, res)) return;
   const dias = Math.min(Math.max(parseInt(req.query.dias || '30', 10) || 30, 1), 90);
   const agora = Date.now();
   const corte = agora - dias * 86400000;
@@ -28152,8 +28162,7 @@ async function calcularTrafegoConjuntos(dias) {
     avisos: [...avisos, ...r.avisos], total: r.total, linhas: r.linhas };
 }
 app.get('/grupos/membros/trafego/conjuntos', async (req, res) => {
-  if (!req.autenticado) return res.status(401).json({ ok: false, erro: 'Sessao invalida ou expirada — faca login novamente.' });
-  if (req.tenantId !== TENANT_PADRAO) return res.status(403).json({ ok: false, erro: 'Visao so da operacao principal.' });
+  if (!exigeOperacaoPrincipal(req, res)) return;
   const dias = Math.min(Math.max(parseInt(req.query.dias || '30', 10) || 30, 1), 31);
   res.json({ ok: true, ...(await calcularTrafegoConjuntos(dias)) });
 });
@@ -28324,6 +28333,7 @@ function _diaSemanaSP(dia) {
 
 // GET /grupos/membros/ltv?dias=60
 app.get('/grupos/membros/ltv', async (req, res) => {
+  if (!exigeOperacaoPrincipal(req, res)) return;
   const dias = Math.min(Math.max(parseInt(req.query.dias || '60', 10) || 60, 7), 180);
   const agora = Date.now();
   const hoje = _censoDia(new Date(agora).toISOString());
@@ -28417,6 +28427,7 @@ async function _financeiroDoPeriodo(de, ate) {
 }
 // GET /financeiro/mensal?mes=2026-09
 app.get('/financeiro/mensal', async (req, res) => {
+  if (!exigeOperacaoPrincipal(req, res)) return;
   const hojeSP = _censoDia(new Date().toISOString());
   const mes = /^\d{4}-\d{2}$/.test(String(req.query.mes || '')) ? String(req.query.mes) : hojeSP.slice(0, 7);
   const ini = mes + '-01';
