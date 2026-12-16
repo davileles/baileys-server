@@ -60,6 +60,7 @@
         "app.get('/grupos/membros/permanencia'",
         "app.get('/grupos/membros/trafego'",
         "app.get('/grupos/membros/trafego/conjuntos'",
+        "app.get('/grupos/membros/trafego/nichos'",
         "app.get('/grupos/membros/publicos'",
         "app.get('/grupos/nomes'",
         "app.get('/historico-seats'",

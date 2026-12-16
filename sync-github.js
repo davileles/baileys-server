@@ -56,6 +56,8 @@ export const NOMES_SINCRONIZAVEIS = new Set([
   // Retrato por conjunto de anuncio (14 dias, a cada 6 h): so numeros
   // agregados, lido pela rotina de anuncios no repo de dados.
   'trafego_conjuntos.json',
+  // Retrato por nicho (mesmo timer): crescimento, retencao e verba por nicho.
+  'trafego_nichos.json',
   // Ledger de entradas/saidas: desde 17/11/2026 sobe em shards mensais
   // (grupos_membros_log_AAAA-MM.json, RE_NOME_MEMBROS abaixo). O arquivo unico
   // tinha ~9 MB e era reenviado inteiro a cada entrada/saida (1,5 GB em 16 h).

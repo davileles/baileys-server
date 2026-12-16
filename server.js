@@ -9552,6 +9552,7 @@ const PRESERVAR_NO_RESET = new Set([
   'contas',                 // credenciais dos numeros secundarios de envio
   'grupos_censo_hist.json', // serie diaria de membros por grupo (grafico de evolucao)
   'trafego_conjuntos.json', // retrato periodico por conjunto de anuncio (rotina de anuncios)
+  'trafego_nichos.json',    // retrato periodico por nicho: crescimento, retencao e verba (rotina de anuncios)
   'grupos_membros_log.json',// ledger de entradas/saidas (retencao e LTV) — o reset de 16/09 zerou
 ]);
 
@@ -27813,7 +27814,7 @@ const TRAFEGO_IMPOSTO_PCT  = Math.max(0, parseFloat(process.env.TRAFEGO_IMPOSTO_
 // Rotas com dinheiro (gasto de anuncio, comissao, LTV) so para a operacao
 // principal logada: 401 sem sessao, 403 para outro operador. Devolve true se
 // pode seguir; senao ja respondeu. Desde 16/12/2026: /grupos/membros/trafego,
-// /trafego/conjuntos, /ltv e /financeiro/mensal.
+// /trafego/conjuntos, /trafego/nichos, /ltv e /financeiro/mensal.
 function exigeOperacaoPrincipal(req, res) {
   if (!req.autenticado) { res.status(401).json({ ok: false, erro: 'Sessao invalida ou expirada — faca login novamente.' }); return false; }
   if (req.tenantId !== TENANT_PADRAO) { res.status(403).json({ ok: false, erro: 'Visao so da operacao principal.' }); return false; }
@@ -28167,6 +28168,222 @@ app.get('/grupos/membros/trafego/conjuntos', async (req, res) => {
   res.json({ ok: true, ...(await calcularTrafegoConjuntos(dias)) });
 });
 
+// ── TRAFEGO POR NICHO: ONDE A VERBA RENDE ───────────────────────────────────
+// Por nicho (trilha de destino do censo, mais Cupons): crescimento, saidas e
+// retencao de quem entrou na janela, contra o gasto da Meta atribuido ao nicho.
+// Janela = os ultimos `dias` dias COMPLETOS em SP (de = hoje - dias, ate =
+// ontem), para bater com a leitura diaria da Meta. Grupo em mais de um nicho
+// conta no nicho especifico (nao geral). Migracao entre grupos nossos nao e
+// entrada nem saida; evento semId e ignorado. Gasto: cada conjunto da Meta
+// (meta.conjuntos: nome -> item) cai num nicho por palavra-chave no nome
+// normalizado (NICHO_PALAVRAS; senao a primeira palavra de 5+ letras do nome do
+// nicho, sem o "s" final). Sem nicho especifico e com "geral"/"teste" no nome,
+// vai para o nicho geral. Item com conjuntos em nichos diferentes, ou sem nicho
+// nenhum, vai para semNicho (junto com gasto do dia que nao veio por item).
+const NICHO_PALAVRAS = [
+  { chaves: ['bebida'], palavras: ['bebida'] },
+  { chaves: ['ferrament'], palavras: ['ferrament'] },
+  { chaves: ['infantil', 'bebe', 'baby', 'kids', 'crianca'], palavras: ['baby', 'kids', 'bebe', 'infantil'] },
+  { chaves: ['cupo'], palavras: ['cupom', 'cupons'] },
+];
+function _normPalavraNicho(s) { return String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+function palavrasDoNicho(n) {
+  const txt = _normPalavraNicho((n.nome || '') + ' ' + (n.id || ''));
+  const out = new Set();
+  for (const e of NICHO_PALAVRAS) if (e.chaves.some(c => txt.includes(c))) e.palavras.forEach(p => out.add(p));
+  if (!out.size) {
+    const w = _normPalavraNicho(n.nome || n.id).split(/[^a-z0-9]+/).find(x => x.length >= 5);
+    if (w) out.add(w.replace(/s$/, ''));
+  }
+  return [...out];
+}
+function _diaSomar(dia, n) { const d = new Date(dia + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+function agregarTrafegoPorNicho({ evs, nichos, censoAtual, censoHistDias, meta, agora, dias }) {
+  const DIA = 86400000;
+  const fator = 1 + TRAFEGO_IMPOSTO_PCT / 100;
+  const r1 = (n) => +n.toFixed(1), r2 = (n) => +n.toFixed(2);
+  const avisos = [];
+  const hoje = _censoDia(new Date(agora).toISOString());
+  const de = _diaSomar(hoje, -dias), ate = _diaSomar(hoje, -1);
+  const naJanela = (d) => d != null && d >= de && d <= ate;
+  const iniJanela = Date.parse(de + 'T00:00:00-03:00');
+
+  // Grupo -> nicho: o nicho especifico vence o geral; entre iguais, o primeiro.
+  const nichoDe = new Map();
+  for (const n of nichos) for (const j of (n.jids || [])) {
+    const atual = nichoDe.get(j);
+    if (!atual || (atual.geral && !n.geral)) nichoDe.set(j, n);
+  }
+  const acc = new Map(nichos.map(n => [n.id, { n, jids: [], entradas: 0, saidas: 0, est: [], g: 0, em: 0, diasG: 0 }]));
+  for (const [j, n] of nichoDe) acc.get(n.id).jids.push(j);
+
+  // Movimentos reais na janela (migracao descontada no conjunto de todos os nichos).
+  const evN = (evs || []).filter(e => nichoDe.has(e.g));
+  const recentes = evN.filter(e => new Date(e.ts).getTime() >= iniJanela - DIA);
+  const { migracao } = classificarMovimentos(recentes);
+  const semIdTs = evN.filter(e => e.semId).map(e => new Date(e.ts).getTime()).sort((a, b) => a - b);
+  const grupoEntrada = new Map();   // n|ts da entrada real -> grupo de entrada
+  recentes.forEach((e, i) => {
+    if (e.semId || migracao.has(i) || !naJanela(_censoDia(e.ts))) return;
+    const a = acc.get(nichoDe.get(e.g).id);
+    if (e.a === 'add') { a.entradas++; grupoEntrada.set(e.n + '|' + new Date(e.ts).getTime(), e.g); }
+    else if (e.a === 'remove') a.saidas++;
+  });
+  // Retencao de quem entrou na janela, no nicho do grupo de entrada.
+  for (const st of montarEstadias(recentes, migracao, agora, semIdTs)) {
+    const g = grupoEntrada.get(st.n + '|' + st.ini);
+    if (!g) continue;
+    acc.get(nichoDe.get(g).id).est.push(st);
+  }
+
+  // Censo: membros hoje e no inicio da janela. O censo de um dia e o FECHAMENTO
+  // daquele dia (ja inclui o saldo do proprio dia), entao o inicio e o fechamento
+  // de `de - 1` (ou o dia medido mais proximo anterior, com ao menos um grupo do
+  // nicho e sem totalManual). Sem nenhum ponto ate `de - 1`, aceita o do proprio
+  // dia `de`; sem nada, null.
+  const medidoAtual = new Map();
+  for (const g of (censoAtual || [])) if (g && typeof g.membros === 'number') medidoAtual.set(g.jid, g.membros);
+  const soma = (v) => v.length ? v.reduce((s, x) => s + x, 0) : null;
+  const vespera = _diaSomar(de, -1);
+  const diasHist = Object.keys(censoHistDias || {}).filter(d => d <= vespera).sort().reverse();
+  const somaNoDia = (d, jids) => {
+    const reg = censoHistDias[d] || {};
+    if (reg.totalManual) return null;
+    const pg = reg.grupos || {};
+    return soma(jids.map(j => pg[j]).filter(x => typeof x === 'number'));
+  };
+  const somaInicio = (jids) => {
+    for (const d of diasHist) {
+      const v = somaNoDia(d, jids);
+      if (v != null) return v;
+    }
+    return (censoHistDias && censoHistDias[de]) ? somaNoDia(de, jids) : null;
+  };
+
+  // Gasto: conjunto -> nicho por palavra-chave; item -> nicho se for um so.
+  const porDiaMeta = (meta && meta.porDia) || {};
+  const diasMetaJanela = Object.keys(porDiaMeta).filter(naJanela).sort();
+  const temLeitura = diasMetaJanela.length > 0;
+  const especificos = nichos.filter(n => !n.geral).map(n => ({ n, palavras: palavrasDoNicho(n) }));
+  const gerais = nichos.filter(n => n.geral);
+  let usouGeral = false;
+  const itemNicho = new Map();   // item -> Set de nichos dos seus conjuntos ('*' = ambiguo)
+  for (const [nome, item] of Object.entries((meta && meta.conjuntos) || {})) {
+    const t = _normPalavraNicho(_normNomeConjunto(nome));
+    const casa = especificos.filter(x => x.palavras.some(p => t.includes(p)));
+    let id = null;
+    if (casa.length === 1) id = casa[0].n.id;
+    else if (casa.length > 1) id = '*';
+    else if (/geral|teste/.test(t) && gerais.length) { id = gerais[0].id; usouGeral = true; }
+    const k = String(item);
+    if (!itemNicho.has(k)) itemNicho.set(k, new Set());
+    if (id) itemNicho.get(k).add(id);
+  }
+  const nichoDoItem = (item) => { const s = itemNicho.get(String(item)); return (s && s.size === 1 && !s.has('*')) ? [...s][0] : null; };
+
+  const semNicho = { g: 0, em: 0, itens: new Set() };
+  let restoJanela = 0;
+  const gastoPorDia = [];
+  for (const d of Object.keys(porDiaMeta).sort()) {
+    const pd = porDiaMeta[d] || {};
+    const jan = naJanela(d);
+    const porN = {};
+    let somaG = 0, somaEm = 0, semG = 0, semEm = 0;
+    for (const [item, it] of Object.entries(pd.itens || {})) {
+      const g = Number(it && it.gasto) || 0, em = Number(it && it.entradas) || 0;
+      somaG += g; somaEm += em;
+      const nid = nichoDoItem(item);
+      if (nid && acc.has(nid)) {
+        porN[nid] = (porN[nid] || 0) + g;
+        if (jan) { const a = acc.get(nid); a.g += g; a.em += em; }
+      } else {
+        semG += g; semEm += em;
+        if (jan && (g || em)) semNicho.itens.add(String(item));
+      }
+    }
+    const resto = Math.max(0, (Number(pd.gasto) || 0) - somaG);
+    semG += resto; semEm += Math.max(0, (Number(pd.entradas) || 0) - somaEm);
+    if (jan) {
+      semNicho.g += semG; semNicho.em += semEm;
+      if (resto > 0.005) restoJanela += resto;
+      for (const [nid, g] of Object.entries(porN)) if (g > 0) acc.get(nid).diasG++;
+    }
+    gastoPorDia.push({ dia: d, total: r2((somaG + resto) * fator),
+      nichos: Object.fromEntries(Object.entries(porN).map(([k, v]) => [k, r2(v * fator)])), semNicho: r2(semG * fator) });
+  }
+  const gTotal = [...acc.values()].reduce((s, a) => s + a.g, 0) + semNicho.g;
+  const emTotal = [...acc.values()].reduce((s, a) => s + a.em, 0) + semNicho.em;
+
+  const linhas = [...acc.values()].map(a => {
+    const membros = soma(a.jids.filter(j => medidoAtual.has(j)).map(j => medidoAtual.get(j)));
+    const membrosInicio = somaInicio(a.jids);
+    const saldo = a.entradas - a.saidas;
+    const bases = [membrosInicio, membros].filter(x => x != null);
+    const media = bases.length ? soma(bases) / bases.length : 0;
+    const out = { id: a.n.id, nome: a.n.nome, geral: !!a.n.geral, grupos: a.jids.length, membros, membrosInicio,
+      entradas: a.entradas, saidas: a.saidas, saldo,
+      crescimentoPct: membrosInicio ? r1(saldo / membrosInicio * 100) : null,
+      saidasPctBase: media > 0 ? r1(a.saidas / media * 100) : null };
+    for (const h of TRAFEGO_HORIZONTES_D) {
+      const ms = h * DIA;
+      let base = 0, fic = 0;
+      for (const st of a.est) { if ((st.lim - st.ini) < ms) continue; base++; if (!(st.fim != null && (st.fim - st.ini) < ms)) fic++; }
+      out['ficou' + h] = { base, pct: base ? r1(fic / base * 100) : null };
+    }
+    const gasto = temLeitura ? r2(a.g * fator) : null;
+    Object.assign(out, {
+      gasto, pctVerba: (temLeitura && gTotal > 0) ? r1(a.g / gTotal * 100) : null,
+      entradasMeta: temLeitura ? a.em : null,
+      custoEntrada: (gasto > 0 && a.entradas > 0) ? r2(gasto / a.entradas) : null,
+      custoEntradaMeta: (gasto > 0 && a.em > 0) ? r2(gasto / a.em) : null,
+      custoSaldo: (gasto > 0 && saldo > 0) ? r2(gasto / saldo) : null,
+      diasComGasto: temLeitura ? a.diasG : null });
+    return out;
+  }).sort((x, y) => (Number(x.geral) - Number(y.geral)) || x.nome.localeCompare(y.nome, 'pt-BR'));
+
+  const somaN = (k) => soma(linhas.map(l => l[k]).filter(x => x != null));
+  const tot = { membros: somaN('membros'), membrosInicio: somaN('membrosInicio'),
+    entradas: somaN('entradas') || 0, saidas: somaN('saidas') || 0 };
+  tot.saldo = tot.entradas - tot.saidas;
+  tot.crescimentoPct = tot.membrosInicio ? r1(tot.saldo / tot.membrosInicio * 100) : null;
+  tot.gasto = temLeitura ? r2(gTotal * fator) : null;
+  tot.entradasMeta = temLeitura ? emTotal : null;
+  tot.diasComGasto = diasMetaJanela.length;
+
+  if (!temLeitura) avisos.push('gasto por nicho ainda sem leitura diaria da Meta');
+  else if (diasMetaJanela.length < dias) avisos.push('leitura da Meta cobre ' + diasMetaJanela.length + ' de ' + dias + ' dias da janela');
+  if (temLeitura && semNicho.itens.size) avisos.push(semNicho.itens.size + ' item(ns) de anuncio sem nicho (conjuntos de nichos diferentes ou sem palavra-chave no nome): gasto em semNicho');
+  if (temLeitura && restoJanela > 0) avisos.push('parte do gasto da Meta veio sem item do painel: somada em semNicho');
+  if (usouGeral && gerais.length > 1) avisos.push('ha ' + gerais.length + ' nichos gerais: o gasto dos conjuntos gerais/teste foi somado todo em ' + gerais[0].nome);
+  return {
+    de, ate, avisos, linhas,
+    semNicho: { gasto: temLeitura ? r2(semNicho.g * fator) : null, entradasMeta: temLeitura ? semNicho.em : null, itens: [...semNicho.itens].sort() },
+    total: tot, gastoPorDia,
+  };
+}
+
+// GET /grupos/membros/trafego/nichos?dias=14 — agregarTrafegoPorNicho com os
+// dados do servidor. Exige sessao da operacao principal. O miolo
+// (calcularTrafegoNichos) e reaproveitado pelo retrato trafego_nichos.json.
+async function calcularTrafegoNichos(dias) {
+  const meta = await gastoMetaPorDia();
+  const nichos = censoNichos();
+  const jids = new Set(nichos.flatMap(n => n.jids));
+  const evs = _membrosLog.eventos.filter(e => jids.has(e.g));
+  const r = agregarTrafegoPorNicho({ evs, nichos, censoAtual: (_censo && _censo.grupos) || [],
+    censoHistDias: (_censoHist && _censoHist.dias) || {}, meta, agora: Date.now(), dias });
+  return { ...r, avisos: [...(meta.aviso ? [meta.aviso] : []), ...r.avisos] };
+}
+app.get('/grupos/membros/trafego/nichos', async (req, res) => {
+  if (!exigeOperacaoPrincipal(req, res)) return;
+  const dias = Math.min(Math.max(parseInt(req.query.dias || '14', 10) || 14, 1), 90);
+  let r;
+  try { r = await calcularTrafegoNichos(dias); }
+  catch (e) { console.warn('[TRAFEGO] por nicho: ' + e.message); return res.status(500).json({ ok: false, erro: e.message }); }
+  res.json({ ok: true, dias, de: r.de, ate: r.ate, regras: { impostoPct: TRAFEGO_IMPOSTO_PCT, horizontes: TRAFEGO_HORIZONTES_D },
+    avisos: r.avisos, linhas: r.linhas, semNicho: r.semNicho, total: r.total, gastoPorDia: r.gastoPorDia });
+});
+
 // GET /grupos/membros/publicos?lista=atuais|sairam|fieis — CSV de telefones
 // para subir a mao como publico personalizado na Meta (coluna `phone`, so
 // digitos com DDI). atuais = participantes de hoje dos grupos do censo, sem
@@ -28295,9 +28512,27 @@ async function gravarRetratoTrafegoConjuntos() {
     console.log('[TRAFEGO] retrato por conjunto gravado: ' + (r.linhas || []).length + ' linha(s), ' + TRAFEGO_CONJ_DIAS + ' dias.');
   } catch (e) { console.warn('[TRAFEGO] falha ao gravar retrato por conjunto: ' + e.message); }
 }
-setTimeout(() => {
+// Retrato por nicho (mesmos 14 dias, mesmo timer) em sessao/trafego_nichos.json,
+// sincronizado em tsp/trafego_nichos.json e lido pela rotina de anuncios. So
+// agregados por nicho: nenhum telefone, jid ou identificador de pessoa.
+const TRAFEGO_NICHOS_ARQ = 'trafego_nichos.json';
+async function gravarRetratoTrafegoNichos() {
+  try {
+    const r = await calcularTrafegoNichos(TRAFEGO_CONJ_DIAS);
+    const retrato = { geradoEm: new Date().toISOString(), dias: TRAFEGO_CONJ_DIAS, de: r.de, ate: r.ate,
+      avisos: r.avisos, linhas: r.linhas, semNicho: r.semNicho, total: r.total };
+    escreverAtomico(SESSAO_DIR + '/' + TRAFEGO_NICHOS_ARQ, JSON.stringify(retrato, null, 2), 'utf-8');
+    agendarPush(TRAFEGO_NICHOS_ARQ);
+    console.log('[TRAFEGO] retrato por nicho gravado: ' + (r.linhas || []).length + ' nicho(s), ' + TRAFEGO_CONJ_DIAS + ' dias.');
+  } catch (e) { console.warn('[TRAFEGO] falha ao gravar retrato por nicho: ' + e.message); }
+}
+function gravarRetratosTrafego() {
   gravarRetratoTrafegoConjuntos().catch(e => console.warn('[TRAFEGO] retrato: ' + e.message));
-  setInterval(() => { gravarRetratoTrafegoConjuntos().catch(e => console.warn('[TRAFEGO] retrato: ' + e.message)); }, TRAFEGO_CONJ_INTERVALO_MS).unref?.();
+  gravarRetratoTrafegoNichos().catch(e => console.warn('[TRAFEGO] retrato por nicho: ' + e.message));
+}
+setTimeout(() => {
+  gravarRetratosTrafego();
+  setInterval(gravarRetratosTrafego, TRAFEGO_CONJ_INTERVALO_MS).unref?.();
 }, 5 * 60 * 1000).unref?.();
 
 // ── QUEM ENTROU FICOU? COORTES POR DIA, LTV ÷ CAC ───────────────────────────
