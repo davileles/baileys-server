@@ -9551,6 +9551,7 @@ const PRESERVAR_NO_RESET = new Set([
   'categorias_cache.json',  // cache asin -> trilha de categoria
   'contas',                 // credenciais dos numeros secundarios de envio
   'grupos_censo_hist.json', // serie diaria de membros por grupo (grafico de evolucao)
+  'trafego_conjuntos.json', // retrato periodico por conjunto de anuncio (rotina de anuncios)
   'grupos_membros_log.json',// ledger de entradas/saidas (retencao e LTV) — o reset de 16/09 zerou
 ]);
 
@@ -17739,6 +17740,27 @@ app.get('/grupos-gestao/grupos', async (req, res) => {
   } catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
 });
 
+// Participantes de um grupo a partir do retrato ja lido (nao consulta o
+// WhatsApp): telefone direto do participante ou, se so houver LID, pelo
+// mapeamento LID -> telefone da conta que esta no grupo. `conta` = apelido da
+// conta nossa quando o participante e uma delas. Usado por /grupos-gestao/membros
+// e pelos publicos para a Meta (/grupos/membros/publicos).
+async function _gmParticipantesDe(retratos, jid, md, nossas = retratos.map(r => ({ id: r.id, ids: _idsDaContaSock(r.sock) }))) {
+  const ref = retratos.find(r => r.mapa[jid]) || retratos[0];
+  const membros = [];
+  for (const p of (md?.participants || [])) {
+    let telefone = _gmTelefoneDe(p);
+    const lidJ = [p.lid, p.id].find(v => String(v || '').endsWith('@lid')) || null;
+    if (!telefone && lidJ) {
+      try { telefone = _gmDigitos(await ref.sock?.signalRepository?.lidMapping?.getPNForLID?.(lidJ)) || null; } catch (e) {}
+    }
+    const ids = _gmIdsParticipante(p);
+    const nossa = nossas.find(n => ids.some(x => n.ids.has(x)));
+    membros.push({ id: p.id, telefone, lid: lidJ ? _gmDigitos(lidJ) : null, admin: p.admin || null, conta: nossa ? nossa.id : null });
+  }
+  return membros;
+}
+
 // Participantes de um grupo.
 app.get('/grupos-gestao/membros', async (req, res) => {
   if (!_gmSoPadrao(req, res)) return;
@@ -17748,19 +17770,7 @@ app.get('/grupos-gestao/membros', async (req, res) => {
     const retratos = await _gmRetratos(String(req.query.forcar || '') === '1');
     const md = _gmMeta(retratos, jid);
     if (!md) return res.status(404).json({ ok: false, erro: 'nenhuma conta conectada participa deste grupo' });
-    const nossas = retratos.map(r => ({ id: r.id, ids: _idsDaContaSock(r.sock) }));
-    const ref = retratos.find(r => r.mapa[jid]) || retratos[0];
-    const membros = [];
-    for (const p of (md.participants || [])) {
-      let telefone = _gmTelefoneDe(p);
-      const lidJ = [p.lid, p.id].find(v => String(v || '').endsWith('@lid')) || null;
-      if (!telefone && lidJ) {
-        try { telefone = _gmDigitos(await ref.sock?.signalRepository?.lidMapping?.getPNForLID?.(lidJ)) || null; } catch (e) {}
-      }
-      const ids = _gmIdsParticipante(p);
-      const nossa = nossas.find(n => ids.some(x => n.ids.has(x)));
-      membros.push({ id: p.id, telefone, lid: lidJ ? _gmDigitos(lidJ) : null, admin: p.admin || null, conta: nossa ? nossa.id : null });
-    }
+    const membros = await _gmParticipantesDe(retratos, jid, md);
     membros.sort((a, b) => (a.admin ? 0 : 1) - (b.admin ? 0 : 1) || String(a.telefone || a.lid).localeCompare(String(b.telefone || b.lid)));
     res.json({ ok: true, jid, nome: md.subject || null, total: membros.length, membros });
   } catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
@@ -28122,11 +28132,9 @@ app.get('/grupos/membros/trafego', async (req, res) => {
 // por quem ficou (gasto da Meta so a partir do primeiro clique identificado).
 // `cobertura` = cliques no convite ÷ entradas do pixel: baixa = parte dos
 // anuncios do conjunto ainda sem o parametro de URL.
-// Exige sessao da operacao principal.
-app.get('/grupos/membros/trafego/conjuntos', async (req, res) => {
-  if (!req.autenticado) return res.status(401).json({ ok: false, erro: 'Sessao invalida ou expirada — faca login novamente.' });
-  if (req.tenantId !== TENANT_PADRAO) return res.status(403).json({ ok: false, erro: 'Visao so da operacao principal.' });
-  const dias = Math.min(Math.max(parseInt(req.query.dias || '30', 10) || 30, 1), 31);
+// Exige sessao da operacao principal. O miolo (calcularTrafegoConjuntos) e
+// reaproveitado pelo retrato periodico (trafego_conjuntos.json).
+async function calcularTrafegoConjuntos(dias) {
   const agora = Date.now();
   const avisos = [];
   let cliques = [];
@@ -28140,9 +28148,148 @@ app.get('/grupos/membros/trafego/conjuntos', async (req, res) => {
   const destinos = new Set(censoAlvos());
   const evs = _membrosLog.eventos.filter(e => destinos.has(e.g));
   const r = agregarTrafegoPorConjunto({ cliques, evs, meta, agora, dias });
-  res.json({ ok: true, dias, regras: { confirmaMin: TRAFEGO_CONFIRMA_MIN, impostoPct: TRAFEGO_IMPOSTO_PCT, horizontes: TRAFEGO_HORIZONTES_D },
-    avisos: [...avisos, ...r.avisos], total: r.total, linhas: r.linhas });
+  return { dias, regras: { confirmaMin: TRAFEGO_CONFIRMA_MIN, impostoPct: TRAFEGO_IMPOSTO_PCT, horizontes: TRAFEGO_HORIZONTES_D },
+    avisos: [...avisos, ...r.avisos], total: r.total, linhas: r.linhas };
+}
+app.get('/grupos/membros/trafego/conjuntos', async (req, res) => {
+  if (!req.autenticado) return res.status(401).json({ ok: false, erro: 'Sessao invalida ou expirada — faca login novamente.' });
+  if (req.tenantId !== TENANT_PADRAO) return res.status(403).json({ ok: false, erro: 'Visao so da operacao principal.' });
+  const dias = Math.min(Math.max(parseInt(req.query.dias || '30', 10) || 30, 1), 31);
+  res.json({ ok: true, ...(await calcularTrafegoConjuntos(dias)) });
 });
+
+// GET /grupos/membros/publicos?lista=atuais|sairam|fieis — CSV de telefones
+// para subir a mao como publico personalizado na Meta (coluna `phone`, so
+// digitos com DDI). atuais = participantes de hoje dos grupos do censo, sem
+// as nossas contas e sem administradores (retrato em memoria, nunca forca
+// releitura no WhatsApp); sairam = saidas do ledger (fora migracao) de quem nao
+// esta mais em grupo nenhum; fieis = esta hoje e nao entrou nos ultimos 30 dias
+// (fora migracao). Cache de 30 min por lista. Exige sessao da operacao
+// principal. Telefone nunca vai para o log, so contagens.
+const PUBLICOS_CACHE_MS = 30 * 60 * 1000;
+const PUBLICOS_FIEIS_DIAS = 30;
+const PUBLICOS_LISTAS = ['atuais', 'fieis', 'sairam'];
+const _publicosCache = new Map();   // lista -> { em, tels: string[] }
+let _publicosAtuaisCache = null;    // { em, tels: Set }
+let _publicosAtuaisEmCurso = null;  // Promise da leitura em andamento
+// `n` do ledger e telefone quando tem ate 13 digitos (LID tem 14+), a mesma
+// regra usada na gestao de grupos.
+function _publicoTelDoN(n) { const s = String(n || ''); return /^\d{10,13}$/.test(s) ? s : null; }
+// LID -> telefone a partir dos eventos do ledger que trouxeram os dois.
+function _publicosMapaLidTel() {
+  const m = new Map();
+  for (const e of _membrosLog.eventos) if (e.tel && e.n && e.n !== e.tel) m.set(e.n, e.tel);
+  return m;
+}
+function _publicoTelDoEvento(e, mapaLid) {
+  if (e.semId) return null;
+  return (e.tel && _gmDigitos(e.tel)) || _publicoTelDoN(e.n) || (e.n && mapaLid.get(e.n)) || null;
+}
+async function _publicosAtuais() {
+  if (_publicosAtuaisCache && Date.now() - _publicosAtuaisCache.em < PUBLICOS_CACHE_MS) return _publicosAtuaisCache.tels;
+  if (_publicosAtuaisEmCurso) return _publicosAtuaisEmCurso;
+  _publicosAtuaisEmCurso = (async () => {
+    if (!_gmContas().length) { const e = new Error('nenhuma conta do WhatsApp conectada'); e.status = 503; throw e; }
+    const retratos = await _gmRetratos(false);
+    if (!retratos.length) { const e = new Error('nenhuma conta do WhatsApp conectada'); e.status = 503; throw e; }
+    const nossas = retratos.map(r => ({ id: r.id, ids: _idsDaContaSock(r.sock) }));
+    const mapaLid = _publicosMapaLidTel();
+    const tels = new Set();
+    let grupos = 0, semRetrato = 0, semTelefone = 0;
+    for (const jid of censoAlvos()) {
+      const md = _gmMeta(retratos, jid);
+      if (!md) { semRetrato++; continue; }
+      grupos++;
+      for (const m of await _gmParticipantesDe(retratos, jid, md, nossas)) {
+        if (m.conta || m.admin) continue;
+        const tel = _gmDigitos(m.telefone) || (m.lid && mapaLid.get(m.lid)) || null;
+        if (tel) tels.add(tel); else semTelefone++;
+      }
+    }
+    console.log('[PUBLICOS] atuais: ' + tels.size + ' telefone(s) em ' + grupos + ' grupo(s)'
+      + (semRetrato ? ', ' + semRetrato + ' grupo(s) fora do retrato' : '') + (semTelefone ? ', ' + semTelefone + ' sem telefone' : '') + '.');
+    _publicosAtuaisCache = { em: Date.now(), tels };
+    return tels;
+  })();
+  try { return await _publicosAtuaisEmCurso; } finally { _publicosAtuaisEmCurso = null; }
+}
+async function _publicosLista(lista) {
+  const c = _publicosCache.get(lista);
+  if (c && Date.now() - c.em < PUBLICOS_CACHE_MS) return c.tels;
+  const atuais = await _publicosAtuais();
+  let out;
+  if (lista === 'atuais') out = atuais;
+  else {
+    const destinos = new Set(censoAlvos());
+    const mapaLid = _publicosMapaLidTel();
+    if (lista === 'sairam') {
+      const evs = _membrosLog.eventos.filter(e => destinos.has(e.g) && !e.semId);
+      const { migracao } = classificarMovimentos(evs);
+      out = new Set();
+      evs.forEach((e, i) => {
+        if (e.a !== 'remove' || migracao.has(i)) return;
+        const tel = _publicoTelDoEvento(e, mapaLid);
+        if (tel && !atuais.has(tel)) out.add(tel);
+      });
+    } else {   // fieis
+      const corte = Date.now() - PUBLICOS_FIEIS_DIAS * 86400000;
+      const evs = _membrosLog.eventos.filter(e => destinos.has(e.g) && !e.semId && new Date(e.ts).getTime() >= corte - 3600000);
+      const { migracao } = classificarMovimentos(evs);
+      const entraram = new Set();
+      evs.forEach((e, i) => {
+        if (e.a !== 'add' || migracao.has(i) || new Date(e.ts).getTime() < corte) return;
+        const tel = _publicoTelDoEvento(e, mapaLid);
+        if (tel) entraram.add(tel);
+      });
+      out = new Set([...atuais].filter(t => !entraram.has(t)));
+    }
+  }
+  const tels = [...out].sort();
+  _publicosCache.set(lista, { em: Date.now(), tels });
+  return tels;
+}
+app.get('/grupos/membros/publicos', async (req, res) => {
+  if (!req.autenticado) return res.status(401).json({ ok: false, erro: 'Sessao invalida ou expirada — faca login novamente.' });
+  if (req.tenantId !== TENANT_PADRAO) return res.status(403).json({ ok: false, erro: 'Visao so da operacao principal.' });
+  const lista = String(req.query.lista || '').trim().toLowerCase();
+  if (!PUBLICOS_LISTAS.includes(lista)) return res.status(400).json({ ok: false, erro: 'lista invalida: use atuais, sairam ou fieis' });
+  try {
+    const tels = await _publicosLista(lista);
+    console.log('[PUBLICOS] lista ' + lista + ': ' + tels.length + ' telefone(s).');
+    res.set({
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+      'Content-Disposition': 'attachment; filename="tica-' + lista + '-' + _fmtDataSP(new Date()) + '.csv"',
+      'X-Total': String(tels.length),
+      'Access-Control-Expose-Headers': 'X-Total, Content-Disposition',
+    });
+    res.status(200).send('phone\n' + (tels.length ? tels.join('\n') + '\n' : ''));
+  } catch (e) {
+    console.warn('[PUBLICOS] lista ' + lista + ' falhou: ' + e.message);
+    res.status(e.status === 503 ? 503 : 500).json({ ok: false, erro: e.message });
+  }
+});
+
+// Retrato periodico por conjunto (14 dias) em sessao/trafego_conjuntos.json,
+// sincronizado com o repo de dados (tsp/trafego_conjuntos.json) e lido pela
+// rotina de anuncios. So numeros agregados, sem telefone. Primeiro 5 min depois
+// do boot, depois a cada 6 h. Roda fora de request: sem contexto de tenant, as
+// leituras de config caem na operacao padrao (igual aos demais timers).
+const TRAFEGO_CONJ_ARQ = 'trafego_conjuntos.json';
+const TRAFEGO_CONJ_DIAS = 14;
+const TRAFEGO_CONJ_INTERVALO_MS = 6 * 3600 * 1000;
+async function gravarRetratoTrafegoConjuntos() {
+  try {
+    const r = await calcularTrafegoConjuntos(TRAFEGO_CONJ_DIAS);
+    escreverAtomico(SESSAO_DIR + '/' + TRAFEGO_CONJ_ARQ, JSON.stringify({ geradoEm: new Date().toISOString(), ...r }, null, 2), 'utf-8');
+    agendarPush(TRAFEGO_CONJ_ARQ);
+    console.log('[TRAFEGO] retrato por conjunto gravado: ' + (r.linhas || []).length + ' linha(s), ' + TRAFEGO_CONJ_DIAS + ' dias.');
+  } catch (e) { console.warn('[TRAFEGO] falha ao gravar retrato por conjunto: ' + e.message); }
+}
+setTimeout(() => {
+  gravarRetratoTrafegoConjuntos().catch(e => console.warn('[TRAFEGO] retrato: ' + e.message));
+  setInterval(() => { gravarRetratoTrafegoConjuntos().catch(e => console.warn('[TRAFEGO] retrato: ' + e.message)); }, TRAFEGO_CONJ_INTERVALO_MS).unref?.();
+}, 5 * 60 * 1000).unref?.();
 
 // ── QUEM ENTROU FICOU? COORTES POR DIA, LTV ÷ CAC ───────────────────────────
 // Cada dia (SP) e uma coorte: de quem entrou, quantos ainda estavam em algum

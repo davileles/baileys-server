@@ -53,6 +53,9 @@ export const NOMES_SINCRONIZAVEIS = new Set([
   'awin_config.json',
   'tenants.json',            // global: registro de operadores (so na raiz)
   'grupos_censo_hist.json',
+  // Retrato por conjunto de anuncio (14 dias, a cada 6 h): so numeros
+  // agregados, lido pela rotina de anuncios no repo de dados.
+  'trafego_conjuntos.json',
   // Ledger de entradas/saidas: desde 17/11/2026 sobe em shards mensais
   // (grupos_membros_log_AAAA-MM.json, RE_NOME_MEMBROS abaixo). O arquivo unico
   // tinha ~9 MB e era reenviado inteiro a cada entrada/saida (1,5 GB em 16 h).
