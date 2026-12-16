@@ -261,7 +261,7 @@ import {
   processarTextoShopee, ehLinkShopee, extrairIdsShopee, buscarProdutoShopee,
   normalizarShopee, credenciaisShopeeOk, montarOfertasShopeeVitrine,
   validarAtribuicao, resolverEncurtadorShopee, chamarShopee, formatarOfertaShopee,
-  descontoCupomResgate, linkShopeeDoNicho, subIdNichoAtivo,
+  descontoCupomResgate, linkShopeeDoNicho, subIdNichoAtivo, origemShopeeDoProduto,
 } from './radar-shopee.js';
 
 // ── RADAR MERCADO LIVRE ───────────────────────────────────────────────────────
@@ -5558,6 +5558,24 @@ function slugNichoDoGrupo(jid) {
   return 'geral';
 }
 
+// Reserva de origem para o resolvedor do nicho quando o link curto nao esta no
+// mapa em memoria (gerado antes de um deploy/reinicio). So quando a oferta diz
+// de qual produto e o link principal sem ambiguidade: id SHOPEE-<loja>-<item>
+// (lista/vitrine e monitor de precos) E o link declarado da oferta e o proprio
+// link principal. Captura de grupo-fonte (asin = so o itemId), cupom e envio
+// manual ficam sem reserva. Nunca lanca.
+function reservaShopeeDoCtx(ctx, principal) {
+  try {
+    const d = ctx?.oferta?.dadosExtraidos || ctx?.dados || {};
+    const r = origemShopeeDoProduto(d.asin);
+    if (!r) return null;
+    const declarado = d.link || ctx?.oferta?.link;
+    if (!declarado) return null;
+    const a = new URL(String(declarado)), b = new URL(String(principal));
+    return (a.hostname === b.hostname && a.pathname === b.pathname) ? r : null;
+  } catch { return null; }
+}
+
 // Troca o link principal da Shopee pela variante do nicho, no texto e no card
 // (mesma variante nos dois). null = nada a trocar. Nunca lanca; link fixo
 // (resgate de cupom, prefixo z no rastreio) e link de outra loja ficam intactos.
@@ -5566,7 +5584,7 @@ async function comShopeeDoNicho(texto, preview, jid, ctx) {
     if (!subIdNichoAtivo() || !texto) return null;
     const principal = linkPrincipalDaMensagem(texto, preview, ctx);
     if (!principal || !ehLinkShopee(principal) || ehLinkFixo(principal)) return null;
-    const variante = await linkShopeeDoNicho(principal, slugNichoDoGrupo(jid));
+    const variante = await linkShopeeDoNicho(principal, slugNichoDoGrupo(jid), reservaShopeeDoCtx(ctx, principal));
     if (!variante || variante === principal) return null;
     const novo = String(texto).replace(/https?:\/\/[^\s`"'<>]+/g, (u) => {
       const m = u.match(/[).,;!?*_~]+$/);

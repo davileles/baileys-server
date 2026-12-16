@@ -22,7 +22,7 @@ import { resolverPrecoDe, FONTE_API } from './preco-de.js';
 import {
   melhorCupom, cupomPorCodigo, cupomVigente, calcularDesconto,
   templateDaLoja, renderTemplate, varsDoProduto, melhorCupomAplicavel,
-  refDoDisparo, aplicarRefNoLink, blocoDoLink,
+  refDoDisparo, aplicarRefNoLink, blocoDoLink, refDeterministico,
 } from './radar-amazon.js';
 
 const API_URL = 'https://open-api.affiliate.shopee.com.br/graphql';
@@ -398,10 +398,12 @@ async function marcarRastreio(p, node) {
 // [ref, 'n' + nicho] (ex.: ["58210633518","nbebidas"]), para o relatorio de
 // conversoes dizer de qual nicho veio a comissao. A origem do produto vem do
 // mapa linkCurto -> {origem, ref}, preenchido em marcarRastreio (so o link do
-// produto: o link de resgate de cupom nunca entra aqui). Fica em memoria: link
-// gerado antes de um deploy sai com o link original.
-// Regras duras: nunca derruba nem atrasa o envio. Link fora do mapa, nicho
-// desconhecido, erro ou demora acima de 4 s = link original. Desliga sem
+// produto: o link de resgate de cupom nunca entra aqui). O mapa fica em memoria;
+// link gerado antes de um deploy/reinicio usa a reserva que quem envia passa
+// (origemShopeeDoProduto, do id SHOPEE-<loja>-<item> da oferta), e a variante
+// gerada por ela volta para o mapa. Sem mapa e sem reserva = link original.
+// Regras duras: nunca derruba nem atrasa o envio. Link sem mapa e sem reserva,
+// nicho desconhecido, erro ou demora acima de 4 s = link original. Desliga sem
 // deploy com SHOPEE_SUBID_NICHO=0.
 export const NICHOS_SUBID = ['babykids', 'bebidas', 'cupons', 'ferramentas', 'geral'];
 const RE_HOST_SHOPEE = /(^|\.)shopee\.com(\.br)?$|^shp\.ee$|^shope\.ee$/i;
@@ -410,6 +412,24 @@ const _origemDoLink = new Map();   // linkCurto -> { origem, ref }
 
 export function subIdNichoAtivo() {
   return String(process.env.SHOPEE_SUBID_NICHO ?? '1').trim() !== '0';
+}
+
+/**
+ * Reserva de origem a partir do id de produto da vitrine/lista
+ * (SHOPEE-<shopId>-<itemId>): { origem, ref } com o MESMO ref que
+ * refDoDisparo daria (na Shopee e refDeterministico(itemId), pois p.asin =
+ * itemId em normalizarShopee). Sem efeito colateral (nao grava no ledger).
+ * Formato diferente = null.
+ */
+const RE_ID_PRODUTO_SHOPEE = /^SHOPEE-(\d+)-(\d+)$/;
+export function origemShopeeDoProduto(produto) {
+  try {
+    const m = String(produto ?? '').trim().match(RE_ID_PRODUTO_SHOPEE);
+    if (!m) return null;
+    const ref = refDeterministico(m[2]);
+    if (!ref) return null;
+    return { origem: 'https://shopee.com.br/product/' + m[1] + '/' + m[2], ref };
+  } catch { return null; }
 }
 
 export function registrarOrigemShopee(linkCurto, origem, ref) {
@@ -422,14 +442,17 @@ export function registrarOrigemShopee(linkCurto, origem, ref) {
 
 /**
  * Fabrica do resolvedor (injetavel para teste). Devolve
- * async (linkCurto, nicho) => link, que NUNCA lanca e sempre devolve um link:
- * a variante do nicho quando der, senao o proprio linkCurto.
+ * async (linkCurto, nicho, reserva?) => link, que NUNCA lanca e sempre devolve
+ * um link: a variante do nicho quando der, senao o proprio linkCurto.
+ * `reserva` ({origem, ref}, opcional) so e usada quando origemDe nao conhece o
+ * link; a variante gerada por ela e registrada (registrar) para as proximas.
  *   gerar(origem, subIds)  -> Promise<string|null>   (gerarLinkAfiliado)
  *   origemDe(linkCurto)    -> {origem, ref}|null
+ *   registrar(linkCurto, origem, ref)                 (registrarOrigemShopee)
  *   ativo()                -> boolean                 (SHOPEE_SUBID_NICHO)
  */
 export function criarResolvedorNichoShopee({
-  gerar, origemDe, ativo = () => true, agora = () => Date.now(),
+  gerar, origemDe, registrar = () => {}, ativo = () => true, agora = () => Date.now(),
   limiteMs = 4000, negativoMs = 10 * 60 * 1000, max = 3000,
   log = (m) => console.log(m),
 } = {}) {
@@ -455,7 +478,7 @@ export function criarResolvedorNichoShopee({
       log('[SHOPEE] nicho: link original mantido (' + motivo + ') ' + linkCurto + ' -> ' + slug);
     } catch { /* log nunca derruba o envio */ }
   };
-  return async function resolver(linkCurto, nicho) {
+  return async function resolver(linkCurto, nicho, reserva = null) {
     const original = linkCurto;
     try {
       if (!linkCurto || !ativo()) return original;
@@ -465,8 +488,12 @@ export function criarResolvedorNichoShopee({
       try { host = new URL(String(linkCurto)).hostname; } catch { return original; }
       if (!RE_HOST_SHOPEE.test(host)) return original;
       const k = String(linkCurto) + '|' + slug;
-      const info = origemDe(String(linkCurto));
-      if (!info || !info.origem || !info.ref) { avisar(k, 'sem origem no mapa', linkCurto, slug); return original; }
+      let info = origemDe(String(linkCurto));
+      let viaReserva = false;
+      if (!info || !info.origem || !info.ref) {
+        if (reserva && reserva.origem && reserva.ref) { info = reserva; viaReserva = true; }
+        else { avisar(k, 'sem origem no mapa', linkCurto, slug); return original; }
+      }
       const c = cache.get(k);
       if (c?.link) return c.link;
       if (c?.falhaAte && c.falhaAte > agora()) { avisar(k, 'falha recente, nova tentativa depois', linkCurto, slug); return original; }
@@ -478,8 +505,9 @@ export function criarResolvedorNichoShopee({
             const v = await gerar(info.origem, [ref, 'n' + slug]);
             if (v && typeof v === 'string' && /^https?:\/\//i.test(v)) {
               guardar(k, { link: v });
+              if (viaReserva) { try { registrar(String(linkCurto), info.origem, info.ref); } catch { /* mapa nunca derruba o envio */ } }
               if (v === String(linkCurto)) avisar(k, 'API devolveu o mesmo link', linkCurto, slug);
-              else { try { log('[SHOPEE] nicho: variante ' + slug + ' gerada para ' + linkCurto); } catch { /* idem */ } }
+              else { try { log('[SHOPEE] nicho: variante ' + slug + ' gerada para ' + linkCurto + (viaReserva ? ' (origem pela reserva)' : '')); } catch { /* idem */ } }
               return v;
             }
             guardar(k, { falhaAte: agora() + negativoMs });
@@ -509,6 +537,7 @@ export function criarResolvedorNichoShopee({
 export const linkShopeeDoNicho = criarResolvedorNichoShopee({
   gerar: (origem, subIds) => gerarLinkAfiliado(origem, subIds),
   origemDe: (l) => _origemDoLink.get(l) || null,
+  registrar: registrarOrigemShopee,
   ativo: subIdNichoAtivo,
 });
 
