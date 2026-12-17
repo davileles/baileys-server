@@ -496,6 +496,7 @@
       "minLinhas": 50,
       "obrigatorio": [
         "export function conjuntoDoCliqueMeta(",
+        "export function consertarMaisDoNome(",
         "export function criarCarregadorIdsMeta(",
         "export function normalizarMapaIds("
       ]
