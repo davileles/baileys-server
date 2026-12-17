@@ -54,6 +54,9 @@ import { join } from 'path';
 import { createHash } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import QRCode from 'qrcode';
+// Traducao de ids da Meta (parametro antigo do gestor) no retrato por conjunto.
+import { conjuntoDoCliqueMeta, criarCarregadorIdsMeta } from './trafego-ids.js';
+import { lerJsonDoRepo as lerJsonDoRepoDados } from './sync-github.js';
 
 // ── RADAR DE MARKETPLACE (Amazon hoje; ML e Shopee entram pelo mesmo pipeline) ─
 import {
@@ -28096,7 +28099,10 @@ function montarEstadias(recentes, migracao, agora, semIdTs = null) {
 // na Meta) mapeado para o item do painel por meta.conjuntos.
 const TRAFEGO_HORIZONTES_D = [1, 3, 7, 30];
 function _normNomeConjunto(s) { return String(s ?? '').normalize('NFC').trim().replace(/\s+/g, ' '); }
-function agregarTrafegoPorConjunto({ cliques, evs, meta, agora, dias }) {
+// `ids` = mapa de dados/anuncios/ids-meta.json ({ anuncios, conjuntos }):
+// clique com utm_content numerico (parametro antigo = id do anuncio) ou vazio
+// e traduzido para o nome do conjunto por conjuntoDoCliqueMeta (trafego-ids.js).
+function agregarTrafegoPorConjunto({ cliques, evs, meta, agora, dias, ids = null }) {
   const DIA = 86400000;
   const corte = agora - dias * DIA;
   const fator = 1 + TRAFEGO_IMPOSTO_PCT / 100;
@@ -28125,7 +28131,7 @@ function agregarTrafegoPorConjunto({ cliques, evs, meta, agora, dias }) {
   const linhas = new Map();
   let identificados = 0, semIdentificacao = 0, entradasConfirmadas = 0;
   for (const { ck, t, add } of casados) {
-    const nomeCj = _normNomeConjunto(ck.utm && ck.utm.content);
+    const nomeCj = _normNomeConjunto(conjuntoDoCliqueMeta(ck, ids));
     let id;
     if (nomeCj) {
       identificados++;
@@ -28269,6 +28275,9 @@ app.get('/grupos/membros/trafego', async (req, res) => {
 // anuncios do conjunto ainda sem o parametro de URL.
 // Exige sessao da operacao principal. O miolo (calcularTrafegoConjuntos) e
 // reaproveitado pelo retrato periodico (trafego_conjuntos.json).
+// Mapa de ids da Meta (dados/anuncios/ids-meta.json, so leitura pela API do
+// GitHub), cache de 30 min (5 min apos falha). Falha vira aviso, nunca erro.
+const idsMetaTrafego = criarCarregadorIdsMeta(() => lerJsonDoRepoDados('anuncios/ids-meta.json'));
 async function calcularTrafegoConjuntos(dias) {
   const agora = Date.now();
   const avisos = [];
@@ -28280,9 +28289,11 @@ async function calcularTrafegoConjuntos(dias) {
   } catch (e) { avisos.push('cliques no convite: ' + e.message); }
   const meta = await gastoMetaPorDia();
   if (meta.aviso) avisos.push(meta.aviso);
+  const ids = await idsMetaTrafego();
+  if (ids.aviso) avisos.push(ids.aviso);
   const destinos = new Set(censoAlvos());
   const evs = _membrosLog.eventos.filter(e => destinos.has(e.g));
-  const r = agregarTrafegoPorConjunto({ cliques, evs, meta, agora, dias });
+  const r = agregarTrafegoPorConjunto({ cliques, evs, meta, agora, dias, ids: ids.mapa });
   return { dias, regras: { confirmaMin: TRAFEGO_CONFIRMA_MIN, impostoPct: TRAFEGO_IMPOSTO_PCT, horizontes: TRAFEGO_HORIZONTES_D },
     avisos: [...avisos, ...r.avisos], total: r.total, linhas: r.linhas };
 }

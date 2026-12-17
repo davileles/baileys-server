@@ -488,7 +488,16 @@
         "export function estadoSync",
         "export function sincronizacaoAtiva",
         "const RE_NOME_LINKS",
-        "function janelaDoArquivo("
+        "function janelaDoArquivo(",
+        "export async function lerJsonDoRepo("
+      ]
+    },
+    "trafego-ids.js": {
+      "minLinhas": 50,
+      "obrigatorio": [
+        "export function conjuntoDoCliqueMeta(",
+        "export function criarCarregadorIdsMeta(",
+        "export function normalizarMapaIds("
       ]
     },
     "tenants.js": {

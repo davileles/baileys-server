@@ -353,6 +353,24 @@ export async function baixarDoGitHub() {
 }
 
 /**
+ * Le um JSON de QUALQUER pasta do repositorio de dados, so leitura: nao grava
+ * em disco nem mexe em sha/fila de envio (17/12/2026: anuncios/ids-meta.json,
+ * mapa de ids da Meta para o retrato de trafego por conjunto). Arquivo acima
+ * de 1 MB vem pelo blob. Lanca em falha; quem chama decide (cache/aviso).
+ */
+export async function lerJsonDoRepo(caminho) {
+  if (!sincronizacaoAtiva()) throw new Error('GITHUB_TOKEN ausente');
+  const c = String(caminho || '');
+  if (!/^[A-Za-z0-9_-]+(\/[A-Za-z0-9_.-]+)*\.json$/.test(c) || c.includes('..')) throw new Error('caminho invalido');
+  const res = await api(c);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const dados = await res.json();
+  const txt = semConteudoInline(dados) ? await conteudoPeloBlob(dados.sha)
+    : Buffer.from(dados.content || '', 'base64').toString('utf-8');
+  return JSON.parse(txt);
+}
+
+/**
  * Baixa UM arquivo do repositorio para ./sessao, sob demanda. Existe para os
  * shards de historico: eles nao entram na varredura do boot (nome dinamico),
  * entao quem for dar append precisa restaurar o shard do mes antes da primeira
