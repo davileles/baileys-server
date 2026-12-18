@@ -405,7 +405,9 @@ async function marcarRastreio(p, node) {
 // Regras duras: nunca derruba nem atrasa o envio. Link sem mapa e sem reserva,
 // nicho desconhecido, erro ou demora acima de 4 s = link original. Desliga sem
 // deploy com SHOPEE_SUBID_NICHO=0.
-export const NICHOS_SUBID = ['babykids', 'bebidas', 'cupons', 'ferramentas', 'geral'];
+// Nichos: babykids | bebidas | cafe (desde 18/12/2026, sub_id 'ncafe') | cupons |
+// ferramentas | geral.
+export const NICHOS_SUBID = ['babykids', 'bebidas', 'cafe', 'cupons', 'ferramentas', 'geral'];
 const RE_HOST_SHOPEE = /(^|\.)shopee\.com(\.br)?$|^shp\.ee$|^shope\.ee$/i;
 const ORIGENS_MAX = 3000;
 const _origemDoLink = new Map();   // linkCurto -> { origem, ref }

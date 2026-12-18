@@ -1708,7 +1708,8 @@ async function chamarCreateLink(urls, tag) {
 // O link curto (meli.la) sai uma vez por oferta, com a etiqueta da CATEGORIA do
 // produto. Na hora do envio a um grupo do TSP, linkMlDoNicho troca esse link
 // por uma variante gerada com a etiqueta do NICHO do grupo (grupogeral,
-// grupobebidas, grupoferramentas, grupobaby), para o painel de afiliados dizer
+// grupobebidas, grupoferramentas, grupobaby, grupocafes — esta desde
+// 18/12/2026), para o painel de afiliados dizer
 // de qual grupo veio a venda. O grupo so-cupons nao tem etiqueta: link original.
 // A URL de origem vem do mapa meli.la -> {origem}, preenchido dentro de
 // gerarLinksAfiliadoMl (cobre todos os chamadores; so link de produto). Fica em
@@ -1721,6 +1722,7 @@ async function chamarCreateLink(urls, tag) {
 // com ML_TAG_NICHO=0.
 export const ETIQUETAS_ML_NICHO = {
   geral: 'grupogeral', bebidas: 'grupobebidas', ferramentas: 'grupoferramentas', babykids: 'grupobaby',
+  cafe: 'grupocafes',   // etiqueta criada pelo dono no ML em 18/12/2026
 };
 const RE_HOST_ML_NICHO = /(^|\.)meli\.la$|(^|\.)mercadolivre\.com(\.br)?$/i;
 const ORIGENS_ML_MAX = 3000;

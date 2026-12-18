@@ -5546,12 +5546,14 @@ async function comLinksRastreados(texto, preview, jid, ctx = {}) {
 
 // ── SUB_ID DA SHOPEE COM O NICHO DO GRUPO (16/12/2026) ──────────────────────
 // Nicho do grupo de destino em slug fixo para o sub_id e para os relatorios:
-// geral | bebidas | ferramentas | babykids | cupons. Mesma precedencia do
+// geral | bebidas | ferramentas | babykids | cafe | cupons (cafe desde
+// 18/12/2026, grupo "Tica Promos - Cafes", trilha de categoria cafe). Mesma precedencia do
 // censoNichos() (cupons vence, depois trilha de categoria, depois trilha geral);
 // grupo so-cupons = cupons (16/12/2026: ID e link de resgate proprios na Amazon);
 // qualquer outro sem nicho especifico = geral. A trilha de categoria cai no slug
 // pelas mesmas palavras-chave de NICHO_PALAVRAS.
 const SLUG_NICHO_SUBID = [
+  ['cafe', ['cafe']],
   ['bebidas', ['bebida']],
   ['ferramentas', ['ferrament']],
   ['babykids', ['infantil', 'bebe', 'baby', 'kids', 'crianca']],
@@ -5618,7 +5620,7 @@ async function comShopeeDoNicho(texto, preview, jid, ctx) {
 // ── ETIQUETA DO ML COM O NICHO DO GRUPO (16/12/2026) ────────────────────────
 // Mesmo desenho do comShopeeDoNicho: troca o link principal do Mercado Livre
 // (meli.la da oferta) pela variante com a etiqueta do nicho do grupo
-// (grupogeral/grupobebidas/grupoferramentas/grupobaby), no texto e no card.
+// (grupogeral/grupobebidas/grupoferramentas/grupobaby/grupocafes), no texto e no card.
 // Grupo so-cupons nao tem etiqueta. null = nada a trocar. Nunca lanca; link
 // fixo e link de outra loja ficam intactos.
 async function comMlDoNicho(texto, preview, jid, ctx) {
@@ -28420,6 +28422,7 @@ const NICHO_PALAVRAS = [
   { chaves: ['ferrament'], palavras: ['ferrament'] },
   { chaves: ['infantil', 'bebe', 'baby', 'kids', 'crianca'], palavras: ['baby', 'kids', 'bebe', 'infantil'] },
   { chaves: ['cupo'], palavras: ['cupom', 'cupons'] },
+  { chaves: ['cafe'], palavras: ['cafe'] },
 ];
 function _normPalavraNicho(s) { return String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
 function palavrasDoNicho(n) {

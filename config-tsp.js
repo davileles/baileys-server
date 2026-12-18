@@ -55,8 +55,8 @@ const CFG_TSP_PADRAO = {
     // comissao por nicho: a venda continua na mesma conta, so o ID muda. Terceira
     // opcao de tagAmazonDoGrupo, depois do mapa por JID e da regra por nome. O
     // nicho do grupo vem do resolvedor registrado pelo server (so grupo do TSP).
-    // Chaves fixas: geral | bebidas | ferramentas | babykids | cupons (grupo
-    // so-cupons). String vazia desliga aquele nicho; chave ausente ou tag
+    // Chaves fixas: geral | bebidas | ferramentas | babykids | cafe | cupons
+    // (grupo so-cupons). String vazia desliga aquele nicho; chave ausente ou tag
     // invalida volta a este padrao.
     // Desligar tudo sem deploy: env AMAZON_TAG_NICHO=0.
     tagsPorNicho: {
@@ -66,6 +66,7 @@ const CFG_TSP_PADRAO = {
       ferramentas: 'ferramentastc-20',
       babykids:    'babykidstc-20',
       cupons:      'socuponstc-20',
+      cafe:        'cafetc-20',   // confirmado pelo dono em 18/12/2026
     },
     // LINK CURTO DE RESGATE DE CUPOM POR NICHO DO GRUPO (16/12/2026).
     //
@@ -77,6 +78,8 @@ const CFG_TSP_PADRAO = {
     // loja. Mesmas chaves de tagsPorNicho; lojas = as de `afiliados`; so https.
     // Objeto vazio desliga aquele nicho; chave ausente ou sem link valido volta
     // a este padrao. So operacao padrao; AMAZON_TAG_NICHO=0 desliga tambem.
+    // cafe (18/12/2026) nao tem link curto de resgate: fica de fora e o grupo
+    // cafe segue com o link global (linksDoNicho devolve {}, sem troca).
     linksPorNicho: {
       // Links confirmados pelo dono em 16/12/2026
       geral:       { amazon: 'https://link.amazon/B06o4Bpdf' },
@@ -320,7 +323,7 @@ function normalizarTagsPorGrupo(bruto) {
 
 // Nichos aceitos em tagsPorNicho: os mesmos slugs do sub_id da Shopee
 // (slugNichoDoGrupo no server). Chave desconhecida e descartada.
-const NICHOS_TAG = ['geral', 'bebidas', 'ferramentas', 'babykids', 'cupons'];
+const NICHOS_TAG = ['geral', 'bebidas', 'ferramentas', 'babykids', 'cupons', 'cafe'];
 
 // Para cada nicho: string vazia explicita = desligado (''); tag valida = ela;
 // ausente, nao-string ou fora do formato da Amazon = padrao do operador.
@@ -671,7 +674,7 @@ function nomeDe(jid) {
   try { return String(_nomeDoGrupo(jid) || ''); } catch (e) { return ''; }
 }
 
-// Nicho do grupo (geral | bebidas | ferramentas | babykids | cupons), tambem injetado
+// Nicho do grupo (geral | bebidas | ferramentas | babykids | cafe | cupons), tambem injetado
 // pelo server no boot. O resolvedor devolve null para grupo que nao e do TSP:
 // grupo do CDV e conversa avulsa nunca recebem tag de nicho.
 let _nichoDoGrupo = null;
