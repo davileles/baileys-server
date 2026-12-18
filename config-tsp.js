@@ -164,7 +164,12 @@ const CFG_TSP_PADRAO = {
     // escopo: 'fora-da-trilha' (padrao) anexa so nos grupos que NAO sao destino
     // de uma trilha da mesma categoria — e o que evita convidar para o grupo de
     // bebidas quem ja esta nele; 'todos' anexa em todo destino; 'so-trilha'
-    // anexa apenas dentro do grupo de nicho.
+    // anexa apenas dentro do grupo de nicho; 'grupo-do-nicho' anexa em todo
+    // envio a um grupo que e destino de uma trilha de uma das `categorias` da
+    // regra, SEJA QUAL FOR a categoria do produto (nao exige categoria
+    // confirmada — ex.: grupo cafe recebe produto que o classificador poe em
+    // bebidas). Regra 'grupo-do-nicho' com `categorias` vazia nunca casa (nao
+    // pega todo grupo de nicho).
     // Primeira regra que casa vence: duas regras aplicaveis nao viram dois
     // blocos empilhados no fim da mensagem.
     regras: [],
@@ -463,7 +468,7 @@ function normalizarLiteraisPorGrupo(bruto) {
   return out;
 }
 
-const ESCOPOS_RODAPE = ['fora-da-trilha', 'todos', 'so-trilha'];
+const ESCOPOS_RODAPE = ['fora-da-trilha', 'todos', 'so-trilha', 'grupo-do-nicho'];
 const TIPOS_RODAPE   = ['oferta', 'cupom', 'manual'];
 
 function normalizarRegrasRodape(bruto) {

@@ -507,6 +507,9 @@ function ehGrupoDoNicho(jid, categorias) {
 /**
  * Texto do rodape extra para um destino. Primeira regra que casa vence —
  * empilhar duas viraria uma mensagem com dois convites no rodape.
+ * Escopos: 'fora-da-trilha' / 'so-trilha' / 'todos' exigem categoria do
+ * produto confirmada quando a regra tem categorias; 'grupo-do-nicho' olha so o
+ * grupo (destino de trilha de uma das categorias da regra), qualquer produto.
  * @param {{jid?:string, tipo?:'oferta'|'cupom'|'manual', categoria?:string|null,
  *          categoriaConfiavel?:boolean}} ctx
  * @returns {string} texto a anexar, ou '' quando nenhuma regra se aplica.
@@ -524,6 +527,14 @@ export function rodapeExtraParaGrupo(ctx = {}) {
   for (const r of regras) {
     if (!r.ativo) continue;
     if (!r.tipos.includes(tipo)) continue;
+    // 'grupo-do-nicho': vale em todo envio ao grupo destino da trilha de uma
+    // das categorias da regra, qualquer que seja a categoria do produto (nao
+    // exige categoria confirmada). Sem categorias, nunca casa.
+    if (r.escopo === 'grupo-do-nicho') {
+      if (!r.categorias.length) continue;
+      if (ehGrupoDoNicho(jid, r.categorias)) return r.texto;
+      continue;
+    }
     // Regra por categoria so vale com classificacao CONFIRMADA: a mesma trava
     // do roteamento de nicho. Convidar para o grupo de bebidas com base num
     // palpite do classificador e pior do que nao convidar.
