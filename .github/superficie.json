@@ -270,7 +270,10 @@
         "function retirarCupomNaoCitado(",
         "function inserirNaFilaEnvio(",
         "function temSeloFeriado(",
-        "app.post('/afiliados/sessoes'"
+        "app.post('/afiliados/sessoes'",
+        "app.get('/nicho-cafe'",
+        "function calibrarNichoCafe(",
+        "function copiaParaCafe("
       ]
     },
     "radar-awin.js": {
@@ -666,6 +669,17 @@
         "export function proximaOcorrencia(",
         "export function mensagemDaOcorrencia(",
         "export function idDaOcorrencia("
+      ]
+    },
+    "nicho-cafe.js": {
+      "minLinhas": 80,
+      "obrigatorio": [
+        "export async function aplicarCalibragemCafe(",
+        "export function listaCafe(",
+        "export const CALIBRAGEM_CAFE",
+        "export function ehProdutoDoNichoCafe(",
+        "export function termoCafeDoTitulo(",
+        "export const TERMOS_CAFE"
       ]
     }
   }

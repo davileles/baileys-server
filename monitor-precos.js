@@ -29,7 +29,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { agendarPush, baixarArquivoDoGitHub } from './sync-github.js';
-import { registrarSeloPreco, registrarSeloQueda, registrarSeloLinhas, listarVitrine, itemVitrine, salvarItemVitrine, removerItemVitrine, cupomPorCodigo, cupomVigente, calcularDesconto, marcarDisparo, itensDoGrupo,
+import { registrarSeloPreco, registrarSeloQueda, registrarSeloLinhas, listarVitrine, itemVitrine, salvarItemVitrine, removerItemVitrine, cupomPorCodigo, cupomVigente, calcularDesconto, marcarDisparo, itensDoGrupo, trilhas,
          buscarProdutos as buscarProdutosAmazon, normalizar as normalizarAmazon, lerCuponsPaginaAmazon } from './radar-amazon.js';
 import { credencialTsp } from './config-tsp.js';
 import { classificarProduto, categoriaConfiavel, avaliarCuradoriaNicho } from './categorizador.js';
@@ -112,6 +112,48 @@ function itensMonitorados({ comCaptura = false } = {}) {
   return vit.concat(extra);
 }
 
+// ── NICHOS SEM GERAL (18/12/2026, nicho cafe) ────────────────────────────────
+// Produto curado num destes nichos (item.nicho) so sai nos destinos das trilhas
+// da PROPRIA categoria: nunca espelha no geral nem entra em trilha geral ou de
+// outro nicho. Sem trilha do nicho com grupo de destino, o monitor nao publica
+// (veredito "nicho X sem grupo, so monitora") — a serie segue sendo gravada.
+// Env NICHOS_SEM_GERAL (CSV); ausente = 'cafe', string vazia desliga. Ver
+// nicho-cafe.js.
+const NICHOS_SEM_GERAL = (process.env.NICHOS_SEM_GERAL === undefined ? 'cafe' : process.env.NICHOS_SEM_GERAL)
+  .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+let _semGrupoVereditos = 0;
+const _semGrupoUltimos = [];   // ultimos 30 vereditos "sem grupo" (memoria, desde o boot)
+export function nichosSemGeral() { return NICHOS_SEM_GERAL.slice(); }
+export function nichoSemGeral(nicho) {
+  const n = String(nicho || '').trim().toLowerCase();
+  return !!n && NICHOS_SEM_GERAL.includes(n);
+}
+/** Ha trilha desta categoria com pelo menos um grupo de destino? */
+export function nichoTemGrupo(nicho) {
+  const n = String(nicho || '').trim();
+  if (!n) return false;
+  try { return trilhas().some(t => t.categoria === n && t.destinos.length > 0); }
+  catch (e) { return false; }
+}
+// Nicho sem geral e sem grupo do nicho: nao publica por caminho nenhum.
+function nichoSoMonitora(nicho) { return nichoSemGeral(nicho) && !nichoTemGrupo(String(nicho).trim()); }
+function motivoSemGrupo(nicho) { return 'nicho ' + String(nicho || '').trim() + ' sem grupo, so monitora'; }
+// Candidato da fila: o nicho curado do item na vitrine manda; sem item, o
+// proprio candidato curado.
+function candidatoSoMonitora(c) {
+  const it = c?.asin ? itemPublicavel(c.asin) : null;
+  return nichoSoMonitora(it?.nicho) || (!!c?.curado && !it && nichoSoMonitora(c?.nicho));
+}
+function registrarSemGrupo(c, onde) {
+  const nicho = String(itemPublicavel(c?.asin)?.nicho || c?.nicho || '').trim();
+  _semGrupoVereditos++;
+  _semGrupoUltimos.unshift({ em: new Date().toISOString(), asin: c?.asin || null, nome: String(c?.nome || '').slice(0, 90),
+    nicho, preco: c?.preco ?? null, quedaPct: c?.quedaPct ?? null, onde });
+  _semGrupoUltimos.splice(30);
+  console.log('[PRECOS] ' + (String(c?.nome || '').slice(0, 60) || c?.asin) + ' (' + (c?.asin || '?') + ') — '
+    + motivoSemGrupo(nicho) + ' (' + onde + (Number.isFinite(c?.quedaPct) ? ', queda ' + c.quedaPct + '%' : '') + ').');
+}
+
 // ── CONFIG PADRAO ────────────────────────────────────────────────────────────
 // Comeca DESLIGADA e em modo sombra: subir esta versao nao muda nada no grupo.
 // O operador liga em tela depois de ver a fila enchendo com coisa que ele
@@ -119,6 +161,7 @@ function itensMonitorados({ comCaptura = false } = {}) {
 const CFG_PADRAO = {
   ativo: false,
   calibragemRegras: '',   // ultima calibragem unica das regras aplicada no boot (CALIBRAGEM_REGRAS)
+  calibragemCafe: '',     // calibragem unica do nicho cafe (nicho-cafe.js, CALIBRAGEM_CAFE)
   // Curadoria que aprende: cada recusa na fila pede motivo, e o motivo pode
   // virar regra (termo no nome, produto, loja) — o candidato seguinte que bater
   // na regra e reprovado com 'evitado: ...' antes de gastar leitura.
@@ -935,6 +978,7 @@ function estruturarCfg(bruto) {
   out.ativo = b.ativo === true;
   out.modo  = ['off', 'sombra', 'on'].includes(b.modo) ? b.modo : CFG_PADRAO.modo;
   if (typeof b.calibragemRegras === 'string') out.calibragemRegras = b.calibragemRegras;
+  if (typeof b.calibragemCafe === 'string') out.calibragemCafe = b.calibragemCafe;
 
   const v = b.varredura || {};
   out.varredura.intervaloMin = limitar(v.intervaloMin, 15, 720, CFG_PADRAO.varredura.intervaloMin);
@@ -1581,14 +1625,17 @@ export function historicoDe(asin) {
 // ── NICHO ────────────────────────────────────────────────────────────────────
 // 'geral' e a ausencia de categoria confiavel, nao uma categoria de verdade —
 // e o mesmo criterio que o roteamento por trilha ja usa.
-function nichoDoProduto(item, titulo) {
+// ignorarSemGeral: a curadoria de um nicho sem geral (cafe) nao vale para o
+// filtro de disparo de ofertas de outras fontes — la a classificacao segue a do
+// classificador (cafe/capsula = Bebidas), como antes do nicho existir.
+function nichoDoProduto(item, titulo, { ignorarSemGeral = false } = {}) {
   // Nicho CURADO vence o classificador, sem discussao. Quem cadastrou o produto
   // escolheu ele para um grupo especifico — exigir que o classificador
   // redescubra isso pelo titulo joga fora o unico sinal que nao erra. E o que
   // faz uma "GSB 450 Bosch 13mm", que nao bate keyword nenhuma de ferramentas,
   // chegar no grupo de ferramentas.
   const curado = String(item?.nicho || '').trim();
-  if (curado) {
+  if (curado && !(ignorarSemGeral && nichoSemGeral(curado))) {
     return {
       nicho: curado,
       classificacao: { categoria: curado, confianca: 1, sinal: 'curadoria', nome: curado },
@@ -2468,7 +2515,7 @@ function filtroDisparoBase({ asin, loja, nome, preco, precoDe, cupom = null, pre
     const { leitura, codigo } = leituraComCupom(preco, precoDe, cupom, precoFinal);
     if (codigo && !item.cupom) item.cupom = codigo;
     const stats = estatisticas(asin);
-    const { nicho } = nichoDoProduto(item, nome || _hist[asin]?.n || item.nome);
+    const { nicho } = nichoDoProduto(item, nome || _hist[asin]?.n || item.nome, { ignorarSemGeral: true });
     const av = avaliar(item, leitura, stats, nicho);
     const c = classificarFiltro(av, stats, nicho);
     // Rigor do nicho (vetarPorNicho) vale para os grupos do nicho; o geral
@@ -2503,7 +2550,7 @@ export function julgarDisparo({ asin, loja, nome, preco, precoDe, origem = null,
   if (codigo && !item.cupom) item.cupom = codigo;
   const h = _hist[asin];
   const stats = estatisticas(asin);
-  const { nicho } = nichoDoProduto(item, nome || h?.n || item.nome);
+  const { nicho } = nichoDoProduto(item, nome || h?.n || item.nome, { ignorarSemGeral: true });
   let av;
   try { av = avaliar(item, leitura, stats, nicho); }
   catch (e) { av = { passou: false, motivo: 'erro: ' + e.message }; }
@@ -2535,7 +2582,7 @@ export function julgarDisparo({ asin, loja, nome, preco, precoDe, origem = null,
 export function dinheiroNaMesa({ horas = 6 } = {}) {
   const corte = Date.now() - horas * 3600000;
   const lista = (_estado.fila || [])
-    .filter(f => f.em && new Date(f.em).getTime() <= corte)
+    .filter(f => f.em && new Date(f.em).getTime() <= corte && !candidatoSoMonitora(f))
     .map(f => {
       const h = _hist[f.asin];
       const ult = h?.ult || null;
@@ -2712,6 +2759,12 @@ function processarLeituraVarredura(item, leitura, resumo, aprovadosRodada) {
   const stats = estatisticasParaGatilho(item);
   const { nicho, curado } = nichoDoProduto(item, leitura.titulo);
   const av = avaliar(item, leitura, stats, nicho, curado);
+  // Nicho sem geral (cafe) sem trilha/grupo do nicho: a serie ja foi gravada
+  // acima; o candidato nao entra na fila (nem card, nem aviso, nem radar).
+  if (av.passou && nichoSoMonitora(item.nicho)) {
+    registrarSemGrupo(av, item.origemSemeadura === 'keepa-radar' ? 'radar keepa' : 'varredura');
+    Object.assign(av, { passou: false, semGrupoNicho: true, motivo: motivoSemGrupo(item.nicho) });
+  }
   resumo.porMotivo[av.motivo] = (resumo.porMotivo[av.motivo] || 0) + 1;
   const soSerie = item.origemSemeadura === 'captura' && !_cfg.vigilancia?.captura?.geraCandidato;
   // Radar do Keepa: alem do avaliar, so vira candidato com as linhas de
@@ -3120,6 +3173,7 @@ async function enviarPrevias(lista) {
 // Candidato repetido substitui o anterior: o preco de agora vale mais do que o
 // preco de tres horas atras, e a fila nao pode crescer com o mesmo produto.
 function enfileirar(av) {
+  if (candidatoSoMonitora(av)) { registrarSemGrupo(av, 'fila'); return; }
   const reg = { ...av, em: new Date().toISOString() };
   const idx = _estado.fila.findIndex(f => f.asin === av.asin);
   if (idx >= 0) { _estado.fila[idx] = reg; return; }
@@ -3144,6 +3198,7 @@ function podarFila() {
   const agora = Date.now();
   _estado.fila = _estado.fila
     .filter(f => (agora - Date.parse(f.em || 0)) < validadeMs)
+    .filter(f => { if (!candidatoSoMonitora(f)) return true; registrarSemGrupo(f, 'fila antiga'); return false; })
     .sort((a, b) => (b.score || 0) - (a.score || 0));
 }
 
@@ -3225,7 +3280,11 @@ function escolherDaFila() {
   const anormal = f => tq.ativo !== false && Number(f.quedaPctBruto ?? f.quedaPct) >= tq.pct;
   // Curados primeiro: sao os que tem hora marcada com um grupo que os espera.
   if (curadoLiberado) {
-    const c = _estado.fila.find(f => f.curado && !anormal(f));
+    // Nicho sem geral (cafe, grupo de teste) so pega o relogio curto depois dos
+    // curados dos grupos de verdade: nao pode atrasar Bebidas/Ferramentas.
+    const semGeral = f => nichoSemGeral(itemPublicavel(f.asin)?.nicho || f.nicho);
+    const c = _estado.fila.find(f => f.curado && !anormal(f) && !semGeral(f))
+      || _estado.fila.find(f => f.curado && !anormal(f));
     if (c) return { escolhido: c, viaCurado: true, bloqueios };
   }
   if (geralLiberado) {
@@ -3263,6 +3322,13 @@ async function tentarPublicar() {
       removerDaFila(escolhido.asin);
       console.log('[PRECOS] Fora da fila: ' + (escolhido.nome || escolhido.asin)
         + ' — produto nao esta mais na vitrine nem na vigilancia de captura.');
+      return;
+    }
+    if (nichoSoMonitora(item.nicho)) {
+      removerDaFila(escolhido.asin);
+      registrarSemGrupo(escolhido, 'publicador');
+      registrarDisparo({ ...escolhido, ok: false, motivo: motivoSemGrupo(item.nicho) });
+      gravar(ARQ_ESTADO, _estado);
       return;
     }
 
@@ -3405,6 +3471,12 @@ async function montarItemMonitor(item, opts = null) {
 }
 
 export async function dispararMonitorado(item, candidato = {}) {
+  // Nicho sem geral sem grupo do nicho: nunca sai pelo monitor, nem pelo botao
+  // publicar da fila (nao ha para onde ir sem cair nos gerais).
+  if (nichoSoMonitora(item?.nicho)) {
+    registrarSemGrupo({ ...candidato, asin: item.asin, nome: candidato.nome || item.nome }, 'disparo');
+    return { ok: false, semGrupoNicho: true, motivo: motivoSemGrupo(item.nicho) };
+  }
   // Cupom sem codigo da Amazon: confere a pagina antes de montar; se a queda
   // do candidato vinha dele e a pagina nao confirma, nao publica.
   if (_cfg.publicacao.aplicarCupom && ehItemAmazon(item)) {
@@ -3477,7 +3549,8 @@ async function prepararOfertaMonitor(item, candidato, o) {
     const fundo = Number.isFinite(quedaPct) && quedaPct >= cfgCur.espelharGeralPct;
     const temCota = !cfgCur.espelhoRespeitaCota
       || cotaDisponivel(item.loja, String(item.nicho).trim()).ok;
-    espelhouNoGeral = fundo && temCota;
+    // Nicho sem geral (cafe): so a trilha do proprio nicho, qualquer queda.
+    espelhouNoGeral = fundo && temCota && !nichoSemGeral(item.nicho);
   }
   // Nicho que vai junto com o geral: curado espelhado leva o proprio nicho;
   // nao-curado leva o nicho do classificador quando a categoria e confiavel e
@@ -3544,13 +3617,14 @@ export async function cardsDaFila({ asins = null } = {}) {
   const lista = _estado.fila
     .filter(f => !filtro || filtro.has(String(f.asin)))
     .map(f => ({ av: f, item: itemPublicavel(f.asin) }))
-    .filter(x => x.item);
+    .filter(x => x.item && !nichoSoMonitora(x.item.nicho));
   // ASIN pedido que ja saiu da fila (a varredura seguinte refaz a fila): o
   // candidato e remontado pela serie — preco de agora contra mediana 30d.
   if (filtro) {
     for (const asin of filtro) {
       if (lista.some(x => String(x.av.asin) === asin)) continue;
       const item = itemVitrine(asin);
+      if (item && nichoSoMonitora(item.nicho)) continue;   // nicho sem geral sem grupo: sem card
       const st = item ? estatisticas(asin) : null;
       if (!item || !st || !Number.isFinite(st.ultimo) || !Number.isFinite(st.mediana30) || st.mediana30 <= 0) continue;
       const nicho = nichoDoProduto(item, _hist[asin]?.n).nicho;
@@ -3630,6 +3704,7 @@ export function simular(regrasParciais = null) {
       const stats = estatisticas(item.asin);
       const { nicho } = nichoDoProduto(item, h.n);
       const av = avaliar(item, { preco: h.ult.preco, precoDe: h.ult.precoDe, disponivel: h.ult.disponivel }, stats, nicho);
+      if (av.passou && nichoSoMonitora(item.nicho)) { av.passou = false; av.motivo = motivoSemGrupo(item.nicho); }
       if (av.passou) saida.passaram.push(av);
       else saida.reprovados[av.motivo] = (saida.reprovados[av.motivo] || 0) + 1;
     }
@@ -3688,6 +3763,36 @@ export function estadoMonitorPrecos() {
     epc: estadoEpc(),
     semeados: listarVitrine().filter(i => i.origemSemeadura === 'epc').length,
   };
+}
+
+/** Nichos sem geral: vitrine, vigiados, trilha, envios e vereditos (GET /nicho-cafe). */
+export function estadoNichosSemGeral() {
+  const porNicho = {};
+  for (const n of NICHOS_SEM_GERAL) {
+    const tr = (() => { try { return trilhas().filter(t => t.categoria === n); } catch { return []; } })();
+    const disp = (_estado.historicoDisparos || []).filter(d => String(d.nicho || '').trim().toLowerCase() === n);
+    porNicho[n] = { naVitrine: 0, vigiados: 0, comSerie: 0,
+      trilhas: tr.map(t => ({ id: t.id, nome: t.nome, destinos: t.destinos.length })),
+      temGrupo: nichoTemGrupo(n),
+      enviosMonitor: disp.filter(d => d.ok).length,
+      disparosSemGrupo: disp.filter(d => !d.ok && /sem grupo/.test(String(d.motivo || ''))).length,
+      naFila: (_estado.fila || []).filter(f => String(itemPublicavel(f.asin)?.nicho || '').trim().toLowerCase() === n).length,
+      cotaDia: _estado.cotas?.porNicho?.[n] || 0 };
+  }
+  const chave = i => String(i?.nicho || '').trim().toLowerCase();
+  for (const i of listarVitrine()) if (porNicho[chave(i)]) porNicho[chave(i)].naVitrine++;
+  const mon = itensMonitorados();
+  for (const i of mon) {
+    const p = porNicho[chave(i)];
+    if (!p) continue;
+    p.vigiados++;
+    if (_hist[i.asin]?.ult?.em) p.comSerie++;
+  }
+  return { nichos: NICHOS_SEM_GERAL.slice(), porNicho, vereditosSemGrupoDesdeBoot: _semGrupoVereditos,
+    ultimosSemGrupo: _semGrupoUltimos.slice(), vigiadosTotal: mon.length,
+    maximoVigiados: _cfg.varredura.maximoVigiados, lojasVarridas: _cfg.varredura.lojas.slice(),
+    monitor: { ativo: !!_cfg.ativo, modo: _cfg.modo }, calibragemCafe: _cfg.calibragemCafe || null,
+    regraCafe: _cfg.regras.porNicho?.cafe || null, cotaCafe: _cfg.publicacao.cotaPorNicho?.cafe ?? null };
 }
 
 /** Lista de monitorados com estatistica — a tabela principal da aba. */

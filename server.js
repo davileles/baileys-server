@@ -122,8 +122,11 @@ import {
   julgarDisparo, vereditosDisparos, dinheiroNaMesa, filtroDisparo,
   recusarCandidato, curadoriaEstado, curadoriaRemover,
   conferirPrecoCard, registrarEnvioCard, cardsDaFila, expurgarLeiturasDaSerie, relatorioLinhas, linhasCapturasRecentes,
-  vereditoLinhas,
+  vereditoLinhas, nichoSemGeral, nichoTemGrupo, estadoNichosSemGeral,
 } from './monitor-precos.js';
+// Nicho cafe de teste (18/12/2026): calibragem unica no boot e em /sync/pull.
+import { aplicarCalibragemCafe, ultimaCalibragemCafe, CALIBRAGEM_CAFE,
+  ehProdutoDoNichoCafe, registrarCopiaCafe, estadoCopiasCafe, NICHO_CAFE } from './nicho-cafe.js';
 import { registrarRotasKeepa, consultarKeepaAgora } from './keepa.js';
 import { registrarRotasDescontinho, historicoShopeeNaHora } from './descontinho.js';
 import { definirAlertaFontes, estadoFontes } from './saude-fontes.js';
@@ -652,6 +655,11 @@ const baileysLogger = pino({ level: 'silent' });
       console.log('[SYNC] Modulos recarregados a partir do repositorio.');
     }
   } catch (e) { console.error('[SYNC] Falha no boot:', e.message); }
+  // Nicho cafe: so depois do download (senao o boot reescreveria por cima).
+  try {
+    const cc = await calibrarNichoCafe();
+    if (cc?.adiada) setTimeout(() => { calibrarNichoCafe().catch(() => {}); }, 5 * 60000);
+  } catch (e) { console.warn('[CAFE] Calibragem no boot falhou:', e.message); }
   // Depois do download: o ledger ja esta com o conteudo do repositorio.
   try { await recuperarLedgerMembrosAnterior(); }
   catch (e) { console.warn('[MEMBROS] Recuperacao do ledger antigo falhou:', e.message); }
@@ -6764,6 +6772,45 @@ function marcarEnvioNoGrupo(chave, jid) {
   }
 }
 
+// ── COPIA PARA O NICHO CAFE (18/12/2026, pedido do Davi) ─────────────────────
+// "Cafe e outras coisas do nicho que sairam em outros grupos vao tambem para o
+// grupo de cafe." O classificador nunca devolve 'cafe', entao oferta de cafe da
+// captura, lista, monitor, radar do Keepa, meta do nicho, card aprovado ou bot
+// saia em Bebidas/gerais e nao chegava ao grupo cafe. Aqui, depois de todos os
+// recortes (manual, nicho, nota), se a oferta e do operador padrao, vai para
+// pelo menos um grupo que NAO e da trilha 'cafe' e e do nicho (item da vitrine
+// com nicho 'cafe' ou titulo de cafe, ehProdutoDoNichoCafe em nicho-cafe.js),
+// os destinos da trilha 'cafe' entram na lista. Nao reavalia nota/filtro/
+// curadoria. Item curado que ja sai so no cafe (NICHOS_SEM_GERAL) nao tem outro
+// grupo na lista, entao nao muda. A mensagem e a mesma (comTagDoGrupo/rodape/
+// rastreio por grupo como nos outros); repeticao de 30 min, paralelo por numero
+// e outbox seguem valendo. Cupom nao passa por aqui. CAFE_COPIA=0 desliga.
+// Devolve { extras, registro } ou null. Nunca lanca.
+function copiaParaCafe(oferta, alvos) {
+  try {
+    if (process.env.CAFE_COPIA === '0' || !oferta || !Array.isArray(alvos) || !alvos.length) return null;
+    const t = tenantContexto();
+    if (t && t !== 'tsp') return null;
+    if (/cupom/i.test(String(oferta.tipoConteudo || '')) || oferta.dadosExtraidos?.subtipo === 'cupom') return null;
+    const doCafe = [...new Set(trilhas().filter(tr => tr.categoria === NICHO_CAFE).flatMap(tr => tr.destinos || []))];
+    if (!doCafe.length) return null;
+    const soCupons = new Set(GRUPOS['tsp_cupons'] || []);
+    if (!alvos.some(j => !doCafe.includes(j) && !soCupons.has(j))) return null;
+    const extras = doCafe.filter(j => !alvos.includes(j));
+    if (!extras.length) return null;
+    const r = ehProdutoDoNichoCafe(oferta, { itemVitrine });
+    if (!r) return null;
+    const motivo = r.motivo === 'titulo' ? 'titulo:' + r.termo : r.motivo;
+    console.log('[CAFE] copia #' + (oferta.id || '?') + ' \u2192 grupo cafe (motivo: ' + motivo + ') +'
+      + extras.length + ' grupo(s): ' + String(r.titulo || '').slice(0, 60));
+    return { extras, registro: { id: oferta.id || null, titulo: r.titulo, motivo: r.motivo, termo: r.termo || null,
+      origem: oferta.origem || (oferta.grupoOrigem ? 'grupo-fonte' : null) } };
+  } catch (e) {
+    console.warn('[CAFE] copia nao avaliada:', e.message);
+    return null;
+  }
+}
+
 async function _despacharOfertaParaDestinos(mensagem, imagem, oferta, opcoes = {}) {
   // Sem fallback: oferta vai para os grupos marcados como DESTINO na aba
   // Grupos, e para mais nenhum. Se nao ha destino marcado, o envio falha com
@@ -6854,6 +6901,11 @@ async function _despacharOfertaParaDestinos(mensagem, imagem, oferta, opcoes = {
       + ' pela nota — ' + alvos.length + ' de ' + antes + ' grupo(s).');
     if (!alvos.length) throw new Error('Nota da oferta abaixo da minima em todas as trilhas.');
   }
+
+  // Copia para o nicho cafe (18/12/2026): oferta de cafe que ja vai para outro
+  // grupo ganha tambem o(s) grupo(s) da trilha 'cafe'. Ver copiaParaCafe.
+  const _copiaCafe = copiaParaCafe(oferta, alvos);
+  if (_copiaCafe) alvos = [...alvos, ..._copiaCafe.extras];
 
   if (!alvos.length) {
     // Fonte so de nicho (de um ou de varios, 07/12/2026) e produto que o
@@ -6955,6 +7007,12 @@ async function _despacharOfertaParaDestinos(mensagem, imagem, oferta, opcoes = {
     console.log('[MKT] Oferta #' + (oferta?.id || '?') + ' em paralelo por ' + _filas.length + ' numero(s) ('
       + [..._porConta.entries()].map(([c, l]) => c + ':' + l.length).join(', ') + ') em '
       + Math.round((Date.now() - _t0Despacho) / 1000) + 's.');
+  }
+  if (_copiaCafe) {
+    try {
+      registrarCopiaCafe({ ..._copiaCafe.registro, grupos: _copiaCafe.extras.length,
+        enviados: _copiaCafe.extras.filter(j => enviados.includes(j)).length });
+    } catch (e) {}
   }
   if (!enviados.length) throw new Error('Nenhum grupo recebeu a oferta.');
   // Vitrine publica: so entra o que realmente saiu em algum grupo. Chamada aqui
@@ -21911,7 +21969,9 @@ app.post('/sync/pull', async (req, res) => {
     carregarRadarConfig(); carregarCuponsBase(); carregarTemplates(); carregarVitrine();
     carregarCategorias(); carregarMonitorPrecos();
     recarregarRadarTenants();
-    res.json({ ok:true, ...r });
+    let cafe = null;
+    try { cafe = await calibrarNichoCafe(); } catch (e) { cafe = { ok:false, erro:e.message }; }
+    res.json({ ok:true, ...r, calibragemCafe: cafe });
   } catch(e) { res.status(500).json({ ok:false, erro:e.message }); }
 });
 
@@ -22983,6 +23043,21 @@ async function _dispararProdutoDaLista(asin, codigoCupom, roteamento = 'geral', 
       if (_soNichoLista && roteamento !== 'so_nicho') console.log('[LISTA] ' + asin + ' nicho ' + _nicho + ' — sai so nos grupos do nicho (LISTA_NICHO_SO_NICHO).');
       console.log('[LISTA] ' + asin + ' nicho ' + _nicho + ' (' + _origemNicho + ')');
     }
+  }
+
+  // NICHO SEM GERAL (18/12/2026, cafe de teste): item curado nesse nicho sai so
+  // na trilha do proprio nicho, qualquer roteamento da lista; sem grupo, pula.
+  const _nichoCur = String(item?.nicho || '').trim();
+  if (nichoSemGeral(_nichoCur)) {
+    if (!nichoTemGrupo(_nichoCur)) {
+      console.log('[LISTA] ' + asin + ' nicho ' + _nichoCur + ' sem grupo, so monitora — pulado.');
+      return { ok:false, motivo: 'nicho ' + _nichoCur + ' sem grupo, so monitora' };
+    }
+    oferta.dadosExtraidos.categoria = _nichoCur;
+    oferta.dadosExtraidos.categoriaConfianca = 1;
+    _opcoesEnvio.categoriaNicho = _nichoCur;
+    _opcoesEnvio.somenteNicho = true;
+    console.log('[LISTA] ' + asin + ' nicho ' + _nichoCur + ' — so na trilha do nicho (NICHOS_SEM_GERAL).');
   }
 
   const r = await enviarOfertaParaDestinos(o.mensagem, null, oferta, _opcoesEnvio);
@@ -24673,6 +24748,31 @@ app.delete('/vitrine/:asin', (req, res) => {
 // ── MONITOR DE QUEDA DE PRECO ────────────────────────────────────────────────
 // Toda configuracao e feita por estes endpoints — nao ha decisao de operacao
 // escondida em constante de codigo nem em variavel de ambiente.
+
+// ── NICHO CAFE (18/12/2026) ──────────────────────────────────────────────────
+// Calibragem unica (nicho-cafe.js): categoria 'cafe' sem keywords, 203 itens da
+// Amazon na vitrine com nicho 'cafe', regra e cota do nicho no monitor. Sempre
+// no tenant raiz (o /sync/pull pode vir com contexto de outro operador).
+function calibrarNichoCafe() {
+  return comContextoTenant(TENANT_PADRAO, () => aplicarCalibragemCafe({
+    categoriasConfig, salvarCategorias, itemVitrine, salvarItemVitrine,
+    totalVitrine: () => listarVitrine().length,
+    configMonitorPrecos, salvarConfigMonitorPrecos,
+  }));
+}
+app.get('/nicho-cafe', (req, res) => {
+  if (!ehAdminRaiz(req)) return res.status(401).json({ ok:false, erro:'faca login no painel' });
+  try {
+    const est = estadoNichosSemGeral();
+    const cfg = configMonitorPrecos();
+    res.json({ ok:true, calibragem: CALIBRAGEM_CAFE,
+      calibragemAplicada: cfg?.calibragemCafe === CALIBRAGEM_CAFE,
+      ultimaExecucao: ultimaCalibragemCafe(),
+      categoriaExiste: !!categoriasConfig().categorias?.cafe,
+      NICHOS_SEM_GERAL: est.nichos, ...est,
+      copias: { ativo: process.env.CAFE_COPIA !== '0', ...estadoCopiasCafe() } });
+  } catch (e) { res.status(500).json({ ok:false, erro:e.message }); }
+});
 
 // Painel completo: config, fila de candidatos, cotas do dia, ultima varredura.
 app.get('/monitor-precos', (req, res) => {
