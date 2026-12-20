@@ -1365,6 +1365,18 @@ export function registrarCupomBase(c) {
     // mesmo motivo do 'ativo': reaparecer num grupo nao devolve o cupom ao uso
     // geral.
     restrito: c.restrito !== undefined ? c.restrito === true : (anterior?.restrito === true),
+    // Momento em que o ML recusou novo resgate no "Inserir codigo" (esgotado,
+    // vencido, inexistente). Enquanto preenchido, a leitura de "Meus cupons"
+    // nao religa o cupom so porque ele segue na conta da operacao. Sobrevive a
+    // recaptura pelo mesmo motivo do 'ativo'.
+    recusadoMlEm: c.recusadoMlEm !== undefined ? c.recusadoMlEm : (anterior?.recusadoMlEm ?? null),
+    // Registro criado so com o codigo (sem regra) para a extensao inserir na
+    // conta do ML: oferta de grupo citou um cupom fora da base e fica segurada
+    // ate a leitura de "Meus cupons" trazer percentual, minimo e teto (espera
+    // do cupom citado, 20/12/2026). Valor 0, nunca gera desconto e fica fora
+    // de toda publicacao; vira cupom normal quando a regra chega (valor > 0).
+    provisorio: c.provisorio === true ? true
+      : (Number(c.valor) > 0 ? false : anterior?.provisorio === true),
   };
   E().cupons[chave] = reg;
   salvarCuponsBase();
@@ -1423,14 +1435,38 @@ export function atualizarCupomBase(chave, campos = {}) {
   if (campos.ativo === true && cupomExpirado(reg) && !esticaValidade) {
     throw new Error('cupom ' + (reg.codigo || chave) + ' esta expirado — ajuste a validade antes de ativar');
   }
-  for (const k of ['ativo', 'valor', 'minimo', 'maximo', 'limite', 'tipo', 'validadeAte', 'observacao', 'idCampanhaLoja', 'confirmadoNoMl', 'restrito', 'insercaoMl']) {
+  for (const k of ['ativo', 'valor', 'minimo', 'maximo', 'limite', 'tipo', 'validadeAte', 'observacao', 'idCampanhaLoja', 'confirmadoNoMl', 'restrito', 'insercaoMl', 'recusadoMlEm', 'provisorio']) {
     if (campos[k] !== undefined) reg[k] = (k === 'maximo' || k === 'limite') ? tetoOuNulo(campos[k]) : campos[k];
   }
+  // Provisorio com regra lida (valor > 0) vira cupom normal.
+  if (Number(reg.valor) > 0) reg.provisorio = false;
+  // Religar explicitamente (operador no painel ou veredito bom do ML) limpa a
+  // trava de recusa. Quem quer manter a trava manda recusadoMlEm junto.
+  if (campos.ativo === true && campos.recusadoMlEm === undefined) reg.recusadoMlEm = null;
   // Mexer na validade nao pode deixar um vencido ligado por descuido.
   if (cupomExpirado(reg)) reg.ativo = false;
   reg.atualizadoEm = new Date().toISOString();
   salvarCuponsBase();
   return reg;
+}
+
+/**
+ * Cupom que o ML recusou para novo resgate no "Inserir codigo" e ainda nao
+ * voltou a ser aceito. A leitura de "Meus cupons" nao religa esse cupom.
+ * CUPOM_ML_TRAVA_RECUSA=0 desliga a trava (comportamento antigo).
+ */
+/**
+ * Cupom provisorio: so o codigo, sem regra, criado para a extensao inserir na
+ * conta do ML enquanto a oferta que o citou espera (20/12/2026).
+ */
+export function cupomProvisorio(reg) {
+  return !!reg && reg.provisorio === true;
+}
+
+export function cupomRecusadoPeloMl(reg) {
+  if (process.env.CUPOM_ML_TRAVA_RECUSA === '0') return false;
+  if (!reg?.recusadoMlEm) return false;
+  return Number.isFinite(Date.parse(reg.recusadoMlEm));
 }
 
 export function removerCupomBase(chave) {
@@ -1628,6 +1664,8 @@ export function codigosDaBaseCitados(loja, textoOriginal) {
   const achados = new Set();
   for (const reg of Object.values(E().cupons)) {
     if (!cupomVigente(reg)) continue;
+    // Provisorio (so o codigo, sem regra) nao e cupom aplicavel.
+    if (reg.provisorio === true) continue;
     if (normalizarTexto(reg.loja) !== lojaKey) continue;
     if (!reg.codigo) continue;
     if (textoCitaCodigo(textoOriginal, reg.codigo)) achados.add(reg.codigo.toUpperCase());
@@ -1806,7 +1844,10 @@ export function cupomCitadoDesconhecido(loja, textoOriginal) {
   // (codigosCitadosNoPost) — antes so "cupom X", e o "Utilize o codigo:
   // `REFORMA50`" da Loucos por Promos passava sem aviso nenhum.
   for (const codigo of codigosCitadosNoPost(texto)) {
-    if (cupomPorCodigo(loja, codigo)) continue;              // ja esta na base
+    // Ja esta na base. Provisorio (so o codigo, aguardando a regra) segue
+    // contando como desconhecido: nao ha regra para calcular o desconto.
+    const _reg = cupomPorCodigo(loja, codigo);
+    if (_reg && _reg.provisorio !== true) continue;
     achados.add(codigo);
   }
   return [...achados];

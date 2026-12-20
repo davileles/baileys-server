@@ -68,7 +68,7 @@ import {
   comTagDoGrupo, previewComTagDoGrupo,
   processarTextoAmazon,
   registrarCupomBase, listarCuponsBase, atualizarCupomBase, removerCupomBase, definirAtivoPorLoja,
-  cupomPorCodigo, cupomVigente, calcularDesconto, melhorCupomAplicavel,
+  cupomPorCodigo, cupomVigente, calcularDesconto, melhorCupomAplicavel, cupomRecusadoPeloMl, cupomProvisorio,
   cupomExpirado, cupomRestrito, cupomGeralDisponivel, desativarExpirados,
   cupomCitadoDesconhecido, extrairCuponsPaginaAmazon, lerCuponsPaginaAmazon,
   janelaCupom, salvarJanelaCupom, dentroDaJanelaCupom,
@@ -186,7 +186,7 @@ import { iniciarAgendaActions, estadoAgenda, dispararAgora, agendaAtiva } from '
 import { iniciarInsercaoMlAuto, enfileirarInsercaoMl, estadoInsercaoMlAuto,
          religarInsercaoMlAuto, pausarInsercaoMlAuto, tokenExtensaoMlOk, extensaoMlConfigurada,
          proximoLoteInsercaoMl, registrarResultadoInsercaoMl, finalizarVisitaInsercaoMl,
-         marcarAusentesLeituraMl, retomarInsercaoMlAposVerificacao } from './insercao-ml-auto.js';
+         marcarAusentesLeituraMl, retomarInsercaoMlAposVerificacao, extensaoMlNoAr } from './insercao-ml-auto.js';
 // E-mails de alerta do seats.aero (lidos por um Apps Script no Gmail) viram
 // mensagem no grupo "Alertas Seats.aero". Detalhes no cabecalho do modulo.
 import { processarEmailsSeats, estadoSeatsAlertas, segredoSeatsOk, seatsAlertasConfigurado,
@@ -10310,6 +10310,114 @@ async function incorporarCupomMlDesconhecido(texto) {
   }
 }
 
+// ── ESPERA DO CUPOM CITADO (ML) ──────────────────────────────────────────────
+// 20/12/2026, decisao do Davi (conversa que nasceu da Dolce Gusto MLB81300344
+// de 19/12; naquele caso o cupom citado ja estava na base). Oferta do ML de
+// grupo monitorado cujo post cita cupom que NAO esta na base nao sai na hora:
+// o codigo entra na base como provisorio (so o codigo, valor 0, restrito), a
+// extensao Captura Tica o insere na conta com prioridade e a leitura de "Meus
+// cupons" traz a regra (percentual, minimo, teto). So entao a oferta e
+// reprocessada (so o pipeline do ML), ja com o cupom. Cupom recusado, extensao
+// fora do ar ou ESPERA_CUPOM_ML_MAX_MS estourado: a oferta segue pelo fluxo de
+// sempre (sem o cupom, com o aviso ao operador). Nenhuma outra oferta e
+// segurada. Fila so em memoria: oferta segurada se perde num redeploy.
+// ML_ESPERA_CUPOM=0 desliga; ML_ESPERA_CUPOM_MAX_MIN troca o limite (15).
+const ESPERA_CUPOM_ML_LIGADA = String(process.env.ML_ESPERA_CUPOM ?? '1') !== '0';
+const ESPERA_CUPOM_ML_MAX_MS = Math.max(1, Number(process.env.ML_ESPERA_CUPOM_MAX_MIN) || 15) * 60000;
+const ESPERA_CUPOM_ML_MAX_ITENS = 30;
+const _esperaCupomMl = new Map();   // id -> { id, jid, texto, opcoes, codigos, desde, tenant }
+let _esperaCupomMlSeq = 0;
+let _liberandoEsperaCupomMl = false;
+// Desfechos da insercao que encerram a espera sem o cupom.
+const ESPERA_CUPOM_ML_ESTADOS_RUINS = new Set(['recusado', 'indisponivel', 'manual', 'conferir', 'ignorado']);
+
+/** Segura a oferta ate o cupom citado ganhar regra. true = segurada. */
+function segurarOfertaPorCupomMl(jid, texto, opcoes, codigos) {
+  if (!ESPERA_CUPOM_ML_LIGADA) return false;
+  if (opcoes?.aposEsperaCupom || opcoes?.leitura) return false;
+  if (_esperaCupomMl.size >= ESPERA_CUPOM_ML_MAX_ITENS) return false;
+  if (!Array.isArray(codigos) || !codigos.length || codigos.length > 3) return false;
+  if (!extensaoMlNoAr()) return false;
+  const hoje = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  for (const codigo of codigos) {
+    let reg = cupomPorCodigo('Mercado Livre', codigo);
+    if (!reg) {
+      reg = registrarCupomBase({ loja: 'Mercado Livre', codigo, tipo: 'pct', valor: 0, provisorio: true, restrito: true,
+        observacao: 'Provisorio: citado em oferta de grupo em ' + hoje + ', aguardando a extensao inserir e ler a regra' });
+      if (!reg) return false;
+    }
+    // Provisorio ja decidido contra (recusado, devolvido ao operador): nao espera.
+    if (reg.ativo === false || ESPERA_CUPOM_ML_ESTADOS_RUINS.has(reg.insercaoMl)) return false;
+    // Ja confirmado na conta e ainda provisorio (regra nao lida): enfileirar
+    // devolve true e a espera e so pela leitura.
+    if (!enfileirarInsercaoMl(reg, { ja: true })) return false;
+  }
+  const id = ++_esperaCupomMlSeq;
+  _esperaCupomMl.set(id, { id, jid, texto, opcoes: { ...(opcoes || {}) }, codigos: [...codigos],
+    desde: Date.now(), tenant: tenantContexto() || null });
+  console.log('[CUPOM-ESPERA] ML oferta segurada: cupom ' + codigos.join(', ') + ' fora da base, inserindo pela extensao (grupo '
+    + (NOMES_GRUPOS.get(jid) || String(jid).split('@')[0]) + ', ate ' + Math.round(ESPERA_CUPOM_ML_MAX_MS / 60000) + ' min)');
+  return true;
+}
+
+/** pronto (regra na base, vigente) | morto (decidido contra) | aguardando. */
+function estadoCupomEsperadoMl(codigo) {
+  const reg = cupomPorCodigo('Mercado Livre', codigo);
+  if (reg && !cupomProvisorio(reg) && Number(reg.valor) > 0 && cupomVigente(reg)) return { estado: 'pronto', reg };
+  if (!reg || reg.ativo === false || ESPERA_CUPOM_ML_ESTADOS_RUINS.has(reg.insercaoMl)) return { estado: 'morto', reg };
+  return { estado: 'aguardando', reg };
+}
+
+async function _liberarItemEsperaCupomMl(item, origem) {
+  const estados = item.codigos.map(c => ({ codigo: c, ...estadoCupomEsperadoMl(c) }));
+  const esgotou = Date.now() - item.desde > ESPERA_CUPOM_ML_MAX_MS;
+  if (!esgotou && estados.some(e => e.estado === 'aguardando')) return;
+  // Sai do Map ANTES de reprocessar: o reprocesso nunca segura de novo.
+  _esperaCupomMl.delete(item.id);
+  const partes = estados.map(e => {
+    const r = e.reg;
+    if (e.estado === 'pronto') return 'cupom ' + e.codigo + ' cadastrado: '
+      + (r.tipo === 'reais' ? 'R$ ' + r.valor : r.valor + '%')
+      + (r.minimo != null ? ', min R$ ' + r.minimo : '') + (r.limite != null ? ', teto R$ ' + r.limite : '');
+    if (e.estado === 'morto') return 'cupom ' + e.codigo + ' ' + (!r ? 'removido da base'
+      : r.insercaoMl === 'recusado' ? 'recusado' : r.ativo === false ? 'desativado' : (r.insercaoMl || 'fora da fila'));
+    return 'cupom ' + e.codigo + ' sem regra';
+  });
+  if (esgotou) partes.push('tempo esgotado');
+  console.log('[CUPOM-ESPERA] ML oferta liberada apos ' + Math.round((Date.now() - item.desde) / 1000) + 's ('
+    + origem + ') — ' + partes.join(' | '));
+  try {
+    await processarRadarMarketplace(item.jid, item.texto, { ...item.opcoes, aposEsperaCupom: true, soMl: true });
+  } catch (e) {
+    console.warn('[CUPOM-ESPERA] Falha ao reprocessar a oferta liberada: ' + e.message);
+  }
+}
+
+/** Libera as ofertas cujo cupom ja tem regra, foi recusado ou passou do tempo. */
+async function liberarEsperaCupomMl(origem) {
+  if (_liberandoEsperaCupomMl || !_esperaCupomMl.size) return;
+  _liberandoEsperaCupomMl = true;
+  try {
+    // Em ordem de chegada, um item por vez.
+    for (const item of [..._esperaCupomMl.values()]) {
+      if (!_esperaCupomMl.has(item.id)) continue;
+      try { await comContextoTenant(item.tenant, () => _liberarItemEsperaCupomMl(item, origem)); }
+      catch (e) { console.warn('[CUPOM-ESPERA] Falha ao liberar oferta: ' + e.message); }
+    }
+  } finally {
+    _liberandoEsperaCupomMl = false;
+  }
+}
+
+/** Diagnostico: ofertas seguradas agora. */
+function esperaOfertasCupomMl() {
+  const agora = Date.now();
+  return [..._esperaCupomMl.values()].map(x => ({ codigos: x.codigos, desdeSeg: Math.round((agora - x.desde) / 1000),
+    grupo: NOMES_GRUPOS.get(x.jid) || String(x.jid).split('@')[0] }));
+}
+
+setInterval(() => { if (_esperaCupomMl.size) liberarEsperaCupomMl('relogio').catch(() => {}); }, 60000).unref?.();
+
 // enfileira em filaPendentes com tipoConteudo 'oferta_amazon'. A partir dai
 // segue exatamente o mesmo caminho de aprovacao dos cupons TSP.
 // O Mercado Livre publica as imagens de produto em WebP, e o WhatsApp so
@@ -10874,11 +10982,13 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
 
   // O cadastro de monitoramento decide loja a loja: um grupo pode estar dentro
   // da janela para Amazon e fora para Shopee.
+  // opcoes.soMl: reprocesso da oferta liberada pela espera do cupom citado
+  // (20/12/2026) — as outras lojas da mensagem ja rodaram na primeira passada.
   const podeAmazon = podeCapturar(jid, 'Amazon');
-  if (podeAmazon.ok) {
+  if (!opcoes.soMl && podeAmazon.ok) {
     try { resultados.push(...await processarTextoAmazon(texto)); }
     catch (e) { console.error('[MKT] Falha no pipeline Amazon:', e.message); }
-  } else if (/amazon|amzn|a\.co/i.test(texto)) {
+  } else if (!opcoes.soMl && /amazon|amzn|a\.co/i.test(texto)) {
     if (podeAmazon.modo === 'leitura' && leituraForaJanelaAtiva()) {
       // O pipeline da Amazon nao gera link de afiliado (a tag e aplicada depois,
       // no envio), entao ele ja serve de leitura sem nenhuma adaptacao.
@@ -10914,7 +11024,15 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
       // a regra ANTES do pipeline, para a oferta ja sair com o desconto.
       try { await incorporarCupomMlDesconhecido(texto); }
       catch (e) { console.warn('[CUPONS-ML] Incorporacao de cupom citado falhou:', e.message); }
+      // Espera do cupom citado (20/12/2026): cupom ainda fora da base segura so
+      // o pipeline do ML desta mensagem ate a extensao trazer a regra. Qualquer
+      // erro aqui = segue o fluxo de sempre.
+      let _seguradaPorCupom = false;
       try {
+        const _citadosSemBase = opcoes.aposEsperaCupom ? [] : cupomCitadoDesconhecido('Mercado Livre', texto);
+        if (_citadosSemBase.length) _seguradaPorCupom = segurarOfertaPorCupomMl(jid, texto, opcoes, _citadosSemBase);
+      } catch (e) { console.warn('[CUPOM-ESPERA] Falha ao segurar oferta:', e.message); _seguradaPorCupom = false; }
+      if (!_seguradaPorCupom) try {
         // Preco anunciado no post: premissa para cadastrar sozinho o cupom que o
         // post cita e o anuncio declara (aprenderCupomCitadoMl, 03/12/2026).
         let _precoPostMl = null;
@@ -10932,7 +11050,7 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
   // a mediana justamente na estatistica que existe para NAO depender do 'de'
   // declarado. E a mesma razao pela qual LOJAS_MONITORAVEIS_PRECO ja exclui as
   // duas do monitor de precos — ler sem poder confiar na leitura nao e ler.
-  if (ehLinkMagalu(texto)) {
+  if (!opcoes.soMl && ehLinkMagalu(texto)) {
     const podeMagalu = podeCapturar(jid, 'Magazine Luiza');
     if (!podeMagalu.ok) {
       console.log('[MONITOR] Magalu ignorada em ' + jid.split('@')[0] + ' — ' + podeMagalu.motivo);
@@ -10942,7 +11060,7 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
     }
   }
 
-  if (ehLinkShopee(texto)) {
+  if (!opcoes.soMl && ehLinkShopee(texto)) {
     const podeShopee = podeCapturar(jid, 'Shopee');
     if (!podeShopee.ok && podeShopee.modo === 'leitura' && leituraForaJanelaAtiva() && credenciaisShopeeOk()) {
       try {
@@ -10958,7 +11076,7 @@ async function processarRadarMarketplace(jid, texto, opcoes = {}) {
       catch (e) { console.error('[SHOPEE] Falha no pipeline:', e.message); }
     }
   }
-  if (ehLinkAwin(texto)) {
+  if (!opcoes.soMl && ehLinkAwin(texto)) {
     const prog = programaAwinPorUrl((texto.match(/https?:\/\/[^\s]+/) || [''])[0]);
     const lojaAwin = String(prog?.name || 'Awin').replace(/\s*\(?(BR(\s*&\s*LATAM)?|LATAM|Global)\)?\s*$/i, '').trim();
     const podeAwin = podeCapturar(jid, lojaAwin);
@@ -25184,6 +25302,11 @@ app.delete('/templates/:loja', (req, res) => {
 // decide o que saiu do ar e o input-code (sync antigo) ou o veredito da
 // extensao na insercao. Usada pelo /cupons/sync-ml e pela leitura que a
 // extensao Captura Tica faz no Chrome do operador (/cupons/auto/leitura).
+// Excecao (19/12/2026, caso LIVROSEJOGOS): cupom que o ML recusou para novo
+// resgate no "Inserir codigo" (recusadoMlEm) NAO e religado so por seguir na
+// conta da operacao — ninguem novo consegue resgata-lo. Ele vai para a
+// reverificacao diaria e so volta quando o ML aceitar de novo ou o operador
+// religar no painel. CUPOM_ML_TRAVA_RECUSA=0 desliga.
 function aplicarLeituraCuponsMl(naPagina, { totalDeclarado = null, semCodigo = 0, criarNovos = true } = {}) {
 
   // Leitura completa = todos os cards do ML foram vistos, somando os que tem
@@ -25199,6 +25322,10 @@ function aplicarLeituraCuponsMl(naPagina, { totalDeclarado = null, semCodigo = 0
   // tres — quem distingue e o proprio ML, no "Inserir codigo". Por isso a
   // decisao sai do loop e vai para a verificacao autoritativa mais abaixo.
   const ausentes = [];
+  // Na conta, mas recusados pelo ML para novo resgate: seguem desligados e vao
+  // para a reverificacao diaria.
+  const recusadosNaConta = [];
+  const travaRecusa = process.env.CUPOM_ML_TRAVA_RECUSA !== '0';
 
   // Percorre a NOSSA base e procura cada cupom na pagina — nao o contrario.
   // Assim os cards sem codigo digitavel deixam de ser um caso especial.
@@ -25223,6 +25350,18 @@ function aplicarLeituraCuponsMl(naPagina, { totalDeclarado = null, semCodigo = 0
     // Recusa antiga que o proprio sync escreveu perde o sentido no momento em
     // que o cupom reaparece na conta. Observacao do operador nao e tocada.
     if (/^Desativado no sync/.test(reg.observacao || '')) campos.observacao = null;
+    // Estar na conta da operacao nao prova que o cupom ainda vale para quem
+    // recebe a oferta: se o ML recusou novo resgate, a leitura nao religa.
+    // Legado (antes de recusadoMlEm existir): reconhecido pela observacao.
+    if (travaRecusa && !reg.recusadoMlEm && reg.insercaoMl === 'recusado'
+        && /^(Reverificado pela extensão:|Recusado na inserção pela extensão:)/.test(reg.observacao || '')) {
+      campos.recusadoMlEm = new Date().toISOString();
+      campos.ativo = false;
+      recusadosNaConta.push({ codigo: reg.codigo, chave: reg.chave, confirmado: true });
+    } else if (cupomRecusadoPeloMl(reg)) {
+      delete campos.ativo;
+      recusadosNaConta.push({ codigo: reg.codigo, chave: reg.chave, confirmado: true });
+    }
     // Validade real: contador tem prioridade sobre o texto ("quarta-feira").
     const validade = naTela.expiraEm || validadeDeTexto(naTela.venceTexto);
     if (validade) campos.validadeAte = validade;
@@ -25258,7 +25397,11 @@ function aplicarLeituraCuponsMl(naPagina, { totalDeclarado = null, semCodigo = 0
       criados.push(c.codigo);
     }
   }
-  return { leituraCompleta, vistos, atualizados, criados, ausentes };
+  if (recusadosNaConta.length) {
+    console.log('[CUPONS-ML] Na conta, mas recusados pelo ML para novo resgate (seguem fora dos posts ate o ML aceitar de novo): '
+      + recusadosNaConta.map(x => x.codigo).join(', '));
+  }
+  return { leituraCompleta, vistos, atualizados, criados, ausentes, recusadosNaConta };
 }
 
 app.post('/cupons/sync-ml', async (req, res) => {
@@ -25407,7 +25550,7 @@ function exigirExtensaoMl(req, res) {
 }
 app.get('/cupons/auto/estado', (req, res) => {
   if (!exigirExtensaoMl(req, res)) return;
-  try { res.json({ ok: true, ...estadoInsercaoMlAuto(), leitura: estadoLeituraCuponsMl() }); }
+  try { res.json({ ok: true, ...estadoInsercaoMlAuto(), leitura: estadoLeituraCuponsMl(), esperaOfertas: esperaOfertasCupomMl() }); }
   catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
 });
 app.get('/cupons/auto/proximo', (req, res) => {
@@ -25419,6 +25562,8 @@ app.post('/cupons/auto/resultado', async (req, res) => {
   if (!exigirExtensaoMl(req, res)) return;
   try { res.json(await registrarResultadoInsercaoMl(req.body || {})); }
   catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
+  // Cupom recusado encerra a espera da oferta que o citou (20/12/2026).
+  liberarEsperaCupomMl('resultado').catch(() => {});
 });
 app.post('/cupons/auto/visita/fim', async (req, res) => {
   if (!exigirExtensaoMl(req, res)) return;
@@ -25716,7 +25861,9 @@ app.get('/cupons/auto/leitura', (req, res) => {
   if (!LEITURA_ML_LIGADA) motivo = 'desligada';
   else if (!est.naJanela) motivo = 'fora_da_janela';
   else if ((_leituraMl.reservadaAte || 0) > agora) motivo = 'em_andamento';
-  else if (desde < (aposVisita ? LEITURA_ML_APOS_VISITA_MS : LEITURA_ML_PERIODO_MS)) motivo = 'recente';
+  // Oferta esperando cupom citado (20/12/2026): a leitura depois da visita sai
+  // com 1 min de intervalo, nao 15 — a regra do cupom recem-inserido so chega por ela.
+  else if (desde < (aposVisita ? (_esperaCupomMl.size ? 60000 : LEITURA_ML_APOS_VISITA_MS) : LEITURA_ML_PERIODO_MS)) motivo = 'recente';
   if (motivo) return res.json({ ok: true, devida: false, motivo, ...est });
   _leituraMl.reservadaAte = agora + LEITURA_ML_RESERVA_MS;
   res.json({ ok: true, devida: true, urls: urlsLeituraCuponsMl(), ...estadoLeituraCuponsMl() });
@@ -25789,7 +25936,7 @@ app.post('/cupons/auto/leitura', (req, res) => {
     // 07/10/2026: confirmados que a pagina nao mostrou vao de carona na proxima
     // visita de insercao para o ML dizer se ainda valem (insercao-ml-auto.js).
     let aReverificar = 0;
-    try { aReverificar = marcarAusentesLeituraMl(r.ausentes); } catch (e) { console.warn('[CUPONS-ML] Falha ao marcar reverificacao:', e.message); }
+    try { aReverificar = marcarAusentesLeituraMl([...r.ausentes, ...(r.recusadosNaConta || [])]); } catch (e) { console.warn('[CUPONS-ML] Falha ao marcar reverificacao:', e.message); }
     _leituraMl.em = agora;
     _leituraMl.resumo = { em: new Date(agora).toISOString(), ok: true, origem: String(b.origem || 'extensao').slice(0, 30),
       naPagina: cupons.length, semCodigo, totalDeclarado, leituraCompleta: r.leituraCompleta,
@@ -25801,6 +25948,8 @@ app.post('/cupons/auto/leitura', (req, res) => {
     res.json({ ok: true, aplicado: true, naPagina: cupons.length, semCodigo, totalDeclarado,
                leituraCompleta: r.leituraCompleta, atualizados: r.atualizados, criados: r.criados,
                ausentes: r.ausentes.map(a => a.codigo), fontes });
+    // Regra lida: libera a oferta que esperava o cupom citado (20/12/2026).
+    liberarEsperaCupomMl('leitura').catch(() => {});
   } catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
 });
 

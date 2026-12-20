@@ -3831,7 +3831,9 @@ export function aprenderCupomCitadoMl(cuponsPagina, preco, texto, opcoes = {}) {
   if (citados.length !== 1) return null;
   const codigo = String(citados[0]).toUpperCase();
   const jaTem = cupomPorCodigo('Mercado Livre', codigo);
-  if (jaTem && (cupomVigente(jaTem) || jaTem.ativo === false)) return null;
+  // Provisorio (so o codigo, aguardando a regra pela extensao, 20/12/2026) nao
+  // conta como cadastrado: a pagina pode completar a regra aqui mesmo.
+  if (jaTem && jaTem.provisorio !== true && (cupomVigente(jaTem) || jaTem.ativo === false)) return null;
   const validos = (cuponsPagina || []).filter(c => c && c.tipo && Number(c.valor) > 0
     && !c.relampago && cupomPaginaValeParaPreco(c, preco));
   if (validos.length !== 1) return null;

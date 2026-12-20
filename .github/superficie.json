@@ -231,6 +231,8 @@
         "app.get('/cupons/auto/leitura'",
         "app.post('/cupons/auto/leitura'",
         "function aplicarLeituraCuponsMl(",
+        "function segurarOfertaPorCupomMl(",
+        "async function liberarEsperaCupomMl(",
         "app.post('/seats-alertas/email'",
         "app.get('/seats-alertas/estado'",
         "app.get('/enviadas-grupos'",
@@ -322,6 +324,8 @@
         "export function contaDoTurno",
         "export function cupomDaLista",
         "export function cupomPorCodigo",
+        "export function cupomProvisorio(",
+        "export function cupomRecusadoPeloMl(",
         "export function cupomVigente",
         "export function definirAtivoPorLoja",
         "export function dentroDaJanelaCupom",
@@ -598,7 +602,8 @@
         "export async function registrarResultadoInsercaoMl",
         "export async function finalizarVisitaInsercaoMl",
         "export function retomarInsercaoMlAposVerificacao",
-        "export function tokenExtensaoMlOk"
+        "export function tokenExtensaoMlOk",
+        "export function extensaoMlNoAr("
       ]
     },
     "seats-alertas.js": {

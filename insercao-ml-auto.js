@@ -280,13 +280,18 @@ function emVisita() { return inseriveis().filter(r => r.insercaoMl === VISITA); 
 function elegiveis(agora = Date.now()) {
   return naFila().filter(r => (estado.liberaEm[r.chave] || 0) <= agora);
 }
-/** Confirmados na conta, ativos, ausentes da ultima leitura e nao reverificados hoje. */
+/**
+ * Confirmados na conta, ausentes da ultima leitura (ou na conta mas recusados
+ * pelo ML para novo resgate) e nao reverificados hoje. Desativado so entra se
+ * tiver recusadoMlEm: e a unica forma de ele voltar sozinho, com o ML aceitando
+ * de novo. Os demais desativados continuam fora.
+ */
 function paraReverificar(agora = Date.now()) {
   const base = dep.listarCuponsBase() || [];
   const out = [];
   for (const chave of Object.keys(estado.reverificar || {})) {
     const r = base.find(x => x.chave === chave);
-    if (!r || !ehMl(r) || !r.codigo || r.ativo === false || r.confirmadoNoMl !== true
+    if (!r || !ehMl(r) || !r.codigo || (r.ativo === false && !r.recusadoMlEm) || r.confirmadoNoMl !== true
         || !RE_CODIGO.test(String(r.codigo))) { delete estado.reverificar[chave]; continue; }
     if (agora - (estado.reverificadoEm[chave] || 0) < REVERIF_INTERVALO_MS) continue;
     out.push(r);
@@ -719,15 +724,18 @@ export async function registrarResultadoInsercaoMl({ visitaId, chave, veredito, 
 
   if (veredito === 'inserido' || veredito === 'ja_tinha') {
     estado.canalOkEm = Date.now(); estado.invalidosSeguidos = 0; estado.problemasSeguidos = 0;
-    marcar(reg, { confirmadoNoMl: true, insercaoMl: 'inserido_auto' });
+    marcar(reg, { confirmadoNoMl: true, insercaoMl: 'inserido_auto', recusadoMlEm: null });
     registrarDesfecho(reg, veredito === 'ja_tinha' ? '☑️ já estava' : '✅ inserido');
   } else if (veredito === 'esgotado' || veredito === 'vencido') {
     estado.canalOkEm = Date.now(); estado.invalidosSeguidos = 0; estado.problemasSeguidos = 0;
-    const campos = { ativo: false, insercaoMl: 'recusado', observacao: 'Recusado na inserção pela extensão: ' + (msg || rc || veredito) };
+    // recusadoMlEm: a leitura de "Meus cupons" nao religa (19/12/2026, LIVROSEJOGOS).
+    const campos = { ativo: false, insercaoMl: 'recusado', observacao: 'Recusado na inserção pela extensão: ' + (msg || rc || veredito), recusadoMlEm: new Date().toISOString() };
     let quando = venceuEm && !isNaN(Date.parse(venceuEm)) ? new Date(venceuEm).toISOString() : null;
     if (!quando && veredito === 'vencido' && dep.validadeDeVencimento) { try { quando = dep.validadeDeVencimento(msg); } catch (e) {} }
     if (quando) campos.validadeAte = quando;
     marcar(reg, campos);
+    // Ja tem resposta do ML hoje: a reverificacao diaria so pergunta de novo em 24 h.
+    estado.reverificadoEm[reg.chave] = Date.now();
     registrarDesfecho(reg, veredito === 'esgotado' ? '🗑 esgotado' : '🗑 vencido');
   } else if (veredito === 'indisponivel') {
     // O ML reconheceu o codigo e respondeu sobre ele: canal vivo. O cupom nao
@@ -746,7 +754,8 @@ export async function registrarResultadoInsercaoMl({ visitaId, chave, veredito, 
       return { ok: true };
     }
     if (Date.now() - (estado.canalOkEm || 0) < CANAL_OK_VALIDADE_MS) {
-      marcar(reg, { ativo: false, insercaoMl: 'recusado', observacao: 'Código inexistente segundo o ML (inserção pela extensão)' });
+      marcar(reg, { ativo: false, insercaoMl: 'recusado', observacao: 'Código inexistente segundo o ML (inserção pela extensão)', recusadoMlEm: new Date().toISOString() });
+      estado.reverificadoEm[reg.chave] = Date.now();
       registrarDesfecho(reg, '🗑 inexistente');
     } else {
       // Sem prova recente de que o canal responde de verdade, "invalido" nao
@@ -842,7 +851,11 @@ async function registrarReverificacao(reg, { veredito, rc, status, mensagem, ven
   if (veredito === 'inserido' || veredito === 'ja_tinha') {
     estado.canalOkEm = Date.now(); estado.invalidosSeguidos = 0; estado.problemasSeguidos = 0;
     // Vale AGORA: validade vencida na base nao pode derruba-lo na proxima hora.
-    const campos = { ativo: true, confirmadoNoMl: true };
+    const campos = { ativo: true, confirmadoNoMl: true, recusadoMlEm: null };
+    // Cupom que o ML tinha recusado e voltou a aceitar: sai do estado de recusa
+    // e a nota automatica velha nao pode ficar num cupom que voltou a valer.
+    if (reg.insercaoMl === 'recusado') campos.insercaoMl = 'inserido_auto';
+    if (/^(Reverificado pela extensão:|Recusado na inserção pela extensão:|Código inexistente segundo o ML)/.test(String(reg.observacao || ''))) campos.observacao = null;
     if (!(Date.parse(reg.validadeAte || '') > Date.now()) && dep.validadeDeTexto) {
       try { const v = dep.validadeDeTexto('amanha'); if (v) campos.validadeAte = v; } catch (e) {}
     }
@@ -851,7 +864,7 @@ async function registrarReverificacao(reg, { veredito, rc, status, mensagem, ven
     registrarDesfecho(reg, veredito === 'ja_tinha' ? '🔎 segue na conta' : '🔎 voltou para a conta');
   } else if (veredito === 'esgotado' || veredito === 'vencido') {
     estado.canalOkEm = Date.now(); estado.invalidosSeguidos = 0; estado.problemasSeguidos = 0;
-    const campos = { ativo: false, insercaoMl: 'recusado', observacao: 'Reverificado pela extensão: ' + (msg || rc || veredito) };
+    const campos = { ativo: false, insercaoMl: 'recusado', observacao: 'Reverificado pela extensão: ' + (msg || rc || veredito), recusadoMlEm: new Date().toISOString() };
     let quando = venceuEm && !isNaN(Date.parse(venceuEm)) ? new Date(venceuEm).toISOString() : null;
     if (!quando && veredito === 'vencido' && dep.validadeDeVencimento) { try { quando = dep.validadeDeVencimento(msg); } catch (e) {} }
     if (quando) campos.validadeAte = quando;
@@ -872,7 +885,7 @@ async function registrarReverificacao(reg, { veredito, rc, status, mensagem, ven
       return { ok: true };
     }
     if (Date.now() - (estado.canalOkEm || 0) < CANAL_OK_VALIDADE_MS) {
-      marcar(reg, { ativo: false, insercaoMl: 'recusado', observacao: 'Código inexistente segundo o ML (reverificação pela extensão)' });
+      marcar(reg, { ativo: false, insercaoMl: 'recusado', observacao: 'Código inexistente segundo o ML (reverificação pela extensão)', recusadoMlEm: new Date().toISOString() });
       delete estado.reverificar[reg.chave];
       registrarDesfecho(reg, '🔎🗑 não existe mais');
     }
@@ -940,18 +953,43 @@ export function insercaoMlAutoLigada() { return LIGADA; }
  * Tenta colocar um cupom recem-capturado na fila. Devolve false quando nao da
  * (desligada, disjuntor aberto, folga, teto do dia) — o chamador segue com a
  * insercao manual (/inserir). O cupom so fica elegivel depois do atraso.
+ * opcoes.ja (20/12/2026, espera do cupom citado): oferta de grupo esperando
+ * este cupom — elegivel na hora, sem o AGRUPAR_MIN; se ja estava na fila,
+ * antecipa. Cupom ja entregue a extensao (em visita) conta como na fila.
  */
-export function enfileirarInsercaoMl(reg) {
+export function enfileirarInsercaoMl(reg, opcoes = {}) {
+  const ja = opcoes.ja === true;
   if (!dep || !podeRodar() || !reg || !reg.chave) return false;
   if (!ehMl(reg) || !reg.codigo || !RE_CODIGO.test(String(reg.codigo))) return false;
   if (reg.confirmadoNoMl === true) return true;
   virarDia();
   if (estado.folgaHoje || tetoAtingido()) return false;
+  if (ja && reg.insercaoMl === VISITA) return true;            // ja esta sendo inserido agora
   if (reg.insercaoMl && reg.insercaoMl !== FILA) return false;   // ja decidido ou devolvido ao operador
   if (!marcar(reg, { insercaoMl: FILA })) return false;
-  agendarLiberacao(reg.chave);
+  agendarLiberacao(reg.chave, { ja });
+  // Ja estava na fila (ou sobrou liberaEm antigo): antecipa para agora.
+  if (ja) estado.liberaEm[reg.chave] = Date.now();
   salvar();
   return true;
+}
+
+/**
+ * Extensao em condicao de inserir um cupom agora: insercao automatica ligada,
+ * sem disjuntor, sem pausa (captcha, 403 passageiro, folga, teto), dentro da
+ * janela e com contato da extensao ha menos de EXTENSAO_AUSENTE_MS. Usado pela
+ * espera do cupom citado (server.js): sem isto a oferta nao e segurada.
+ */
+export function extensaoMlNoAr() {
+  if (!dep || !podeRodar()) return false;
+  const agora = Date.now();
+  if (estado.verificacao) return false;
+  if ((estado.pausaAte || 0) > agora) return false;
+  if (!dentroDaJanela(agora)) return false;
+  virarDia();
+  if (estado.folgaHoje || tetoAtingido()) return false;
+  const contato = estado.ultimoContatoExt || 0;
+  return !!contato && agora - contato <= EXTENSAO_AUSENTE_MS;
 }
 
 /**

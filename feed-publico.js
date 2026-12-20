@@ -235,6 +235,9 @@ function montarCupons() {
     // quebrada no checkout, entao fica de fora — ele so aparece atrelado ao
     // produto especifico em que vale.
     .filter(cupomGeralDisponivel)
+    // Provisorio (so o codigo, aguardando a extensao ler a regra, 20/12/2026):
+    // valor 0, nunca vai a publico.
+    .filter(c => c.provisorio !== true)
     .map(c => ({
       codigo:     c.codigo,
       loja:       nomeLojaPublico(c.loja),
