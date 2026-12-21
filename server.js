@@ -10321,6 +10321,10 @@ async function incorporarCupomMlDesconhecido(texto) {
 // fora do ar ou ESPERA_CUPOM_ML_MAX_MS estourado: a oferta segue pelo fluxo de
 // sempre (sem o cupom, com o aviso ao operador). Nenhuma outra oferta e
 // segurada. Fila so em memoria: oferta segurada se perde num redeploy.
+// 21/12/2026 (caso KITSDEPRESENTE): cupom ja inserido na conta (confirmadoNoMl)
+// com uma leitura de "Meus cupons" aplicada depois do inicio da espera tambem
+// libera — o card sem codigo digitavel nao traz a regra, e a pagina do anuncio
+// a completa no reprocesso (aprenderCupomCitadoMl); antes esperava os 15 min.
 // ML_ESPERA_CUPOM=0 desliga; ML_ESPERA_CUPOM_MAX_MIN troca o limite (15).
 const ESPERA_CUPOM_ML_LIGADA = String(process.env.ML_ESPERA_CUPOM ?? '1') !== '0';
 const ESPERA_CUPOM_ML_MAX_MS = Math.max(1, Number(process.env.ML_ESPERA_CUPOM_MAX_MIN) || 15) * 60000;
@@ -10360,16 +10364,24 @@ function segurarOfertaPorCupomMl(jid, texto, opcoes, codigos) {
   return true;
 }
 
-/** pronto (regra na base, vigente) | morto (decidido contra) | aguardando. */
-function estadoCupomEsperadoMl(codigo) {
+/**
+ * pronto (regra na base, vigente) | morto (decidido contra) | inserido (na
+ * conta, sem regra, e uma leitura de "Meus cupons" ja aplicada depois de
+ * `desde`: esperar mais nao traz a regra) | aguardando.
+ */
+function estadoCupomEsperadoMl(codigo, desde) {
   const reg = cupomPorCodigo('Mercado Livre', codigo);
   if (reg && !cupomProvisorio(reg) && Number(reg.valor) > 0 && cupomVigente(reg)) return { estado: 'pronto', reg };
   if (!reg || reg.ativo === false || ESPERA_CUPOM_ML_ESTADOS_RUINS.has(reg.insercaoMl)) return { estado: 'morto', reg };
+  // Leitura com falha tambem mexe em _leituraMl.em (empurra a nova tentativa):
+  // so conta a leitura aplicada (resumo.ok).
+  if ((cupomProvisorio(reg) || !(Number(reg.valor) > 0)) && reg.confirmadoNoMl === true
+      && _leituraMl?.resumo?.ok === true && Number(_leituraMl?.em || 0) > Number(desde || 0)) return { estado: 'inserido', reg };
   return { estado: 'aguardando', reg };
 }
 
 async function _liberarItemEsperaCupomMl(item, origem) {
-  const estados = item.codigos.map(c => ({ codigo: c, ...estadoCupomEsperadoMl(c) }));
+  const estados = item.codigos.map(c => ({ codigo: c, ...estadoCupomEsperadoMl(c, item.desde) }));
   const esgotou = Date.now() - item.desde > ESPERA_CUPOM_ML_MAX_MS;
   if (!esgotou && estados.some(e => e.estado === 'aguardando')) return;
   // Sai do Map ANTES de reprocessar: o reprocesso nunca segura de novo.
@@ -10381,6 +10393,7 @@ async function _liberarItemEsperaCupomMl(item, origem) {
       + (r.minimo != null ? ', min R$ ' + r.minimo : '') + (r.limite != null ? ', teto R$ ' + r.limite : '');
     if (e.estado === 'morto') return 'cupom ' + e.codigo + ' ' + (!r ? 'removido da base'
       : r.insercaoMl === 'recusado' ? 'recusado' : r.ativo === false ? 'desativado' : (r.insercaoMl || 'fora da fila'));
+    if (e.estado === 'inserido') return 'cupom ' + e.codigo + ' inserido na conta, regra pela pagina do anuncio';
     return 'cupom ' + e.codigo + ' sem regra';
   });
   if (esgotou) partes.push('tempo esgotado');
