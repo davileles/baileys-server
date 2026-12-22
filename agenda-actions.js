@@ -39,6 +39,21 @@ const HISTORICO_MAX = 60;
 //   jaRodouMin — se o workflow ja teve run criado nos ultimos N minutos, pula
 const JOBS = [
   {
+    // Dispara no minuto 1 de cada hora: o job espera o post do feed aparecer e
+    // encerra em segundos se nao ha post naquela hora. jaRodouMin 0 de
+    // proposito: o workflow tem trava propria contra envio em dobro e
+    // concurrency, e pular um disparo aqui atrasaria a divulgacao.
+    id: 'divulgar-post',
+    repo: 'davileles/dados',
+    workflow: 'divulgar-post.yml',
+    ref: 'main',
+    horas: [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+    minuto: 1,
+    dias: null,
+    jaRodouMin: 0,
+    descricao: 'Divulga o post do feed nos grupos assim que ele vai ao ar',
+  },
+  {
     id: 'coletar-historico',
     repo: 'davileles/painel-cdv',
     workflow: 'coletar-historico.yml',
