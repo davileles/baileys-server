@@ -30,9 +30,10 @@ const SESSAO_DIR = './sessao';
 const ESTADO_PATH = SESSAO_DIR + '/agenda_actions.json';
 const HISTORICO_MAX = 60;
 
-// Espelha os crons que existem hoje nos .yml do painel-cdv. Mudar horario aqui
-// NAO muda o .yml: o cron de la e so fallback, e os dois podem divergir sem
-// quebrar nada (jaRodouMin absorve a diferenca).
+// Espelha os crons que existem hoje nos .yml do painel-cdv e do dados (o repo
+// de cada job esta no campo "repo"). Mudar horario aqui NAO muda o .yml: o cron
+// de la e so fallback, e os dois podem divergir sem quebrar nada (jaRodouMin
+// absorve a diferenca).
 //   horas   — horas cheias no fuso de SP em que o job deve rodar
 //   minuto  — minuto do disparo dentro da hora
 //   dias    — dias da semana (0=domingo). null = todos
@@ -99,6 +100,21 @@ const JOBS = [
     dias: null,
     jaRodouMin: 180,
     descricao: 'Rotacao semestral de passagens (janela sem concorrencia)',
+  },
+  {
+    // O das 03h precisa terminar antes da rotina das 04h. O cron do
+    // dados/ler-meta.yml e so fallback: atrasava horas (o slot das 17h rodou
+    // 22h56 em 21/12/2026). O GITHUB_TOKEN precisa de Actions: read and write
+    // tambem no repo dados.
+    id: 'ler-meta',
+    repo: 'davileles/dados',
+    workflow: 'ler-meta.yml',
+    ref: 'main',
+    horas: [3, 11, 17],
+    minuto: 4,
+    dias: null,
+    jaRodouMin: 45,
+    descricao: 'Leitura dos anuncios da Meta e sugestoes de verba (so leitura)',
   },
 ];
 
