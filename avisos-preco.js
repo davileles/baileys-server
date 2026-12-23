@@ -1195,6 +1195,7 @@ const GRUPOS_BOAS_VINDAS = [
   ['🛒', 'Ofertas gerais', 'geral'],
   ['🎟️', 'Só cupons', 'cupons'],
   ['🍻', 'Bebidas', 'bebidas'],
+  ['☕', 'Cafés', 'cafe'],
   ['👶', 'Bebê e Kids', 'babykids'],
   ['🔧', 'Ferramentas', 'ferramentas'],
 ];
