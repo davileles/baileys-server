@@ -12,6 +12,8 @@ import makeWASocket, {
   jidNormalizedUser,
   generateWAMessageFromContent,
   normalizeMessageContent,
+  getBinaryNodeChild,
+  getBinaryNodeChildren,
 } from '@whiskeysockets/baileys';
 
 // Versao do WhatsApp Web informada no login. Em 30/11/2026 o WhatsApp passou a
@@ -51,7 +53,7 @@ import { Boom } from '@hapi/boom';
 import { readFileSync, writeFileSync, renameSync, unlinkSync, existsSync, mkdirSync } from 'fs';
 import { readdir, unlink, writeFile as writeFileAsync, readFile as readFileAsync, rename as renameAsync, mkdir as mkdirAsync, rm as rmAsync, stat as statAsync, statfs as statfsAsync } from 'fs/promises';
 import { join } from 'path';
-import { createHash } from 'crypto';
+import { createHash, timingSafeEqual } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import QRCode from 'qrcode';
 // Traducao de ids da Meta (parametro antigo do gestor) no retrato por conjunto.
@@ -1201,6 +1203,34 @@ app.use((req, res, next) => {
   comContextoTenant(req.tenantId, next);
 });
 
+// ── LOGIN NAS ROTAS DE GESTAO DE GRUPOS (23/12/2026) ─────────────────────────
+// Expunham telefone de membro e permitiam remover gente sem credencial. Passa
+// quem tem sessao valida (X-TSP-Token/?tsp_token=, resolvida acima) ou a chave
+// de operador (X-CDV-Op = CAMPANHAS_KEY; sem a env a chave nunca vale). Fica
+// ANTES de qualquer rota e usa o casamento do proprio Express (mesmas regras de
+// maiuscula, barra final e encoding das rotas protegidas).
+function chaveOperadorOk(req) {
+  const chave = process.env.CAMPANHAS_KEY || '';
+  const veio = String(req.headers['x-cdv-op'] || '');
+  if (!chave || !veio) return false;
+  const h = (v) => createHash('sha256').update(v).digest();
+  return timingSafeEqual(h(veio), h(chave));
+}
+function guardaGestaoGrupos({ soPadrao = true } = {}) {
+  return (req, res, next) => {
+    if (req._uiGruposPublica || chaveOperadorOk(req)) return next();
+    if (req.autenticado !== true) return res.status(401).json({ ok:false, erro:'Sessao invalida ou expirada — faca login novamente.' });
+    if (soPadrao && req.tenantId !== TENANT_PADRAO) return res.status(403).json({ ok:false, erro:'disponivel so na operacao padrao' });
+    next();
+  };
+}
+// Unica excecao: a interface (so codigo), carregada por <script>. GET e HEAD.
+app.get('/grupos-gestao/ui.js', (req, res, next) => { req._uiGruposPublica = true; next(); });
+app.use('/grupos-gestao', guardaGestaoGrupos());
+app.use('/shield', guardaGestaoGrupos());
+app.use('/grupos/membros/eventos', guardaGestaoGrupos());
+app.post('/contas/:id/grupos-acao', guardaGestaoGrupos({ soPadrao: false }));   // multi-operador: a rota trata o tenant
+
 // Acao na fila de aprovacao (gestor, painel ou o proprio bot) fecha os cards
 // do bot de passagens que ficaram desatualizados: decidido de um lado, some
 // do outro. Ver avisarMudancaFilaPassagens em bot-cdv-passagens.js.
@@ -1962,6 +1992,8 @@ async function conectarConta(id) {
       try {
         if (typeof s.ws?.on === 'function') {
           s.ws.on('CB:receipt,type:retry', (node) => registrarRetryTelemetria(apelidoDaConta(id), node));
+          // Aviso de suspensao/reativacao de grupo (o Baileys ignora). So escuta.
+          s.ws.on('CB:notification,type:w:gp2', (node) => sgNotificacaoGrupo(apelidoDaConta(id), node));
         }
       } catch (e) {}
     }
@@ -13929,7 +13961,8 @@ async function _avisarOperador(texto, opcoes = {}) {
     registrarAlerta({
       nivel: _normalizou ? 'info' : (opcoes.critico ? 'critico' : 'atencao'),
       origem: 'watchdog',
-      chave: 'watchdog:' + _prim.replace(/[^a-zA-Z ]/g, '').trim().slice(0, 60),
+      // opcoes.chave: quando a 1a linha so muda por numero/nome (dois grupos).
+      chave: 'watchdog:' + (opcoes.chave || _prim.replace(/[^a-zA-Z ]/g, '').trim().slice(0, 60)),
       soRegistrar: true,
       titulo: _prim.replace(/[*_`]/g, '').slice(0, 160),
       corpo: texto,
@@ -14370,12 +14403,14 @@ setInterval(async () => {
 const TRAVA_DESCONEXAO_MS = 10 * 60 * 1000;   // conta secundaria fora ha 10 min
 const RODIZIO_VAGAS_MIN = Math.max(10, parseInt(process.env.RODIZIO_VAGAS_MIN || '100', 10) || 100);
 let _rodizioVagas = { em: 0, portas: [] };
+let _rodizioErro = false;   // ultima sonda falhou: a lista e a antiga (ou nenhuma)
 async function sondarRodizioVagas() {
   try {
     const r = await fetch(CDV_PROXY_URL + '/gg/vagas', { signal: AbortSignal.timeout(15000) });
     const d = await r.json();
-    if (d && d.ok) _rodizioVagas = { em: Date.now(), portas: d.portas || [] };
-  } catch (e) { /* proxy fora: mantem a ultima leitura; a trava do wa-envio cobre o resto */ }
+    if (d && d.ok) { _rodizioVagas = { em: Date.now(), portas: d.portas || [] }; _rodizioErro = false; }
+    else _rodizioErro = true;
+  } catch (e) { _rodizioErro = true; /* proxy fora: mantem a ultima leitura; a trava do wa-envio cobre o resto */ }
 }
 setInterval(sondarRodizioVagas, 5 * 60 * 1000).unref?.();
 setTimeout(sondarRodizioVagas, 90 * 1000).unref?.();
@@ -14487,6 +14522,23 @@ function avaliarTravas() {
       titulo: 'Insercao automatica de cupom no ML parada pelo disjuntor: ' + (typeof ml.disjuntor === 'string' ? ml.disjuntor : JSON.stringify(ml.disjuntor)) };
   } catch (e) {}
 
+  // Grupo suspenso pelo WhatsApp (sentinela). O aviso grave sai na hora por
+  // sgMarcarSuspensao; aqui fica so na lista e no resumo da manha.
+  try {
+    const alvosSg = _sgAlvos();
+    for (const [jid, g] of Object.entries(_sg().grupos)) {
+      if (!g?.suspenso || !alvosSg.includes(jid)) continue;
+      const quando = new Date(g.suspenso.em).toLocaleString('pt-BR', { timeZone: TZ_SP, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).replace(',', '');
+      atuais['grupo:suspenso:' + jid] = { nivel: 'critico', soRegistrar: true,
+        titulo: 'Grupo ' + _sgNome(jid, g) + ' SUSPENSO pelo WhatsApp desde ' + quando };
+    }
+  } catch (e) { console.warn('[TRAVAS] suspensos: ' + e.message); }
+
+  // Sem leitura valida do rodizio desde o boot (ou sonda com erro) nao da para
+  // dizer que a porta voltou: antes, todo restart "resolvia" as travas rodizio:*
+  // e um minuto depois reabria todas, reenviando tudo (23/12/2026).
+  const rodizioLido = _rodizioVagas.em > 0 && !_rodizioErro;
+
   let mudou = false;
   for (const [id, t] of Object.entries(atuais)) {
     if (_travas[id]) { _travas[id].titulo = t.titulo; _travas[id].nivel = t.nivel; continue; }
@@ -14500,10 +14552,11 @@ function avaliarTravas() {
   }
   for (const id of Object.keys(_travas)) {
     if (atuais[id]) continue;
+    if (id.startsWith('rodizio:') && !rodizioLido) continue;
     const t = _travas[id]; delete _travas[id]; mudou = true;
     const durMin = Math.round((agora - (t.desde || agora)) / 60000);
     registrarAlerta({ nivel: 'info', origem: 'trava', chave: 'trava-ok:' + id + ':' + agora, janelaMs: 0,
-      soRegistrar: !!(id.startsWith('principal:')),
+      soRegistrar: id.startsWith('principal:') || id.startsWith('grupo:suspenso:'),   // reativacao ja avisada pela sentinela
       titulo: 'OK — trava resolvida: ' + t.titulo,
       corpo: '✅ OK — trava resolvida apos ' + durMin + ' min: ' + t.titulo }).catch(() => {});
   }
@@ -15024,6 +15077,12 @@ async function conectar() {
       avisarEntradaCdv(sock, u);
       registrarSaidaCdv(sock, u);
     });
+    // Aviso de suspensao/reativacao de grupo (o Baileys ignora). So escuta.
+    try {
+      if (typeof sock.ws?.on === 'function') {
+        sock.ws.on('CB:notification,type:w:gp2', (node) => sgNotificacaoGrupo('principal', node));
+      }
+    } catch (e) { console.warn('[SENTINELA] Nao foi possivel escutar avisos de grupo:', e.message); }
     // Grupo novo (criado agora ou em que a conta acabou de entrar). Sem isto o
     // cache NOMES_GRUPOS so era preenchido em connection==='open', entao grupo
     // criado depois da conexao ficava invisivel em GET /grupos ate reconectar.
@@ -16910,7 +16969,7 @@ const SHIELD_TIPOS_POSTAGEM = ['conversation', 'extendedTextMessage', 'imageMess
   'documentMessage', 'stickerMessage', 'contactMessage', 'contactsArrayMessage', 'locationMessage', 'liveLocationMessage',
   'pollCreationMessage', 'pollCreationMessageV2', 'pollCreationMessageV3', 'groupInviteMessage', 'buttonsMessage', 'listMessage',
   'templateMessage', 'interactiveMessage', 'eventMessage', 'productMessage', 'orderMessage', 'albumMessage'];
-const SHIELD_INTRUSO_PADRAO = { ativo: true, modo: 'protect', tetoDia: 60, varrerOutrosGrupos: true };
+const SHIELD_INTRUSO_PADRAO = { ativo: true, modo: 'protect', tetoDia: 60, varrerOutrosGrupos: true, ddisBloqueados: ['57'] };
 function _shieldIntrusoCfg() {
   const s = _shieldCarregar();
   s.intruso = { ...SHIELD_INTRUSO_PADRAO, ...(s.intruso || {}) };
@@ -17005,8 +17064,13 @@ async function _shieldExpulsar(jid, ids, { msgKey = null, alvoId = null, bloquea
   if (alvo && (part || msgKey)) {
     try {
       const r = await exec.sock.groupParticipantsUpdate(jid, [alvo], 'remove');
-      feitos.push(String(r?.[0]?.status || '') === '200' ? 'removeu' : 'remover status ' + (r?.[0]?.status || '?'));
-    } catch (e) { feitos.push('remover falhou: ' + e.message); }
+      const removeu = String(r?.[0]?.status || '') === '200';
+      feitos.push(removeu ? 'removeu' : 'remover status ' + (r?.[0]?.status || '?'));
+      if (removeu) sgGrupoVivo(jid, 'remoção feita', exec.id);
+    } catch (e) {
+      feitos.push('remover falhou: ' + e.message);
+      if (sgErroDeSuspensao(e.message)) sgMarcarSuspensao(jid, true, { fonte: 'erro', detalhe: e.message, conta: exec.id });
+    }
   } else feitos.push('ja nao estava no grupo');
   if (bloquear && alvo) {
     try { await exec.sock.updateBlockStatus(alvo, 'block'); feitos.push('bloqueou'); }
@@ -17101,8 +17165,90 @@ async function shieldIntruso(msg, contaId, sockDe) {
       + (modo === 'protect' ? 'Mensagem apagada, número removido, bloqueado e posto na lista de bloqueio dos grupos.' : 'Só observado (modo OBSERVE).') }).catch(() => {});
   return true;
 }
-// Entrada em grupo do Tica Promos de quem esta na lista: remove na hora.
+// ── DDI PROIBIDO (23/12/2026) ────────────────────────────────────────────────
+// Numero de DDI bloqueado (padrao +57) nao fica em grupo do Tica Promos: sai na
+// entrada e entra na lista de bloqueio. A regra so vale para TELEFONE. O LID
+// (...@lid) e um numero opaco que pode comecar com 57 — nunca passa por aqui.
+function shieldDdiBloqueado(tel) {
+  const d = String(tel || '').replace(/\D/g, '');
+  if (d.length < 10 || d.length > 15) return null;
+  return (_shieldIntrusoCfg().ddisBloqueados || []).find(x => d.startsWith(x)) || null;
+}
+// Telefone que veio no proprio participante (objeto ou jid em texto); null se so ha LID.
+function _shieldTelDireto(p) {
+  const o = (p && typeof p === 'object') ? p : { id: p };
+  if (/^\+?\d{10,15}$/.test(String(o.phoneNumber || ''))) return _gmDigitos(o.phoneNumber);
+  for (const v of [o.phoneNumber, o.jid, o.id]) if (/@(s\.whatsapp\.net|c\.us)$/.test(String(v || ''))) return _gmDigitos(v);
+  return null;
+}
+function _shieldIdsDoEvento(p) {
+  return (p && typeof p === 'object') ? _gmIdsParticipante(p) : [_gmDigitos(p)].filter(Boolean);
+}
+function _shieldAnotarRemocao(b, jid, r, extra = {}) {
+  b.removidoDe = [...(b.removidoDe || []), { grupo: jid, nome: NOMES_GRUPOS.get(jid) || null, em: new Date().toISOString(), por: r.por, acao: r.feitos, ...extra }].slice(-50);
+  _shieldSalvar();
+}
+// Entrada em grupo do Tica Promos de quem esta na lista (ou tem DDI proibido): remove na hora.
 const _shieldEntradasVistas = new Map();   // grupo|id -> ts (varias contas veem o mesmo evento)
+function _shieldTirarNaEntrada(jid, b, { ids, alvoId, apelido }) {
+  const chave = jid + '|' + b.ids[0];
+  if ((_shieldEntradasVistas.get(chave) || 0) > Date.now() - SHIELD_DEDUP_MS) return;
+  _shieldEntradasVistas.set(chave, Date.now());
+  const nome = NOMES_GRUPOS.get(jid) || jid;
+  const ddi = shieldDdiBloqueado(b.tel);
+  _shieldFila = _shieldFila.then(async () => {
+    await new Promise(r => setTimeout(r, 4000));   // o retrato do grupo precisa ver a entrada
+    _gmInvalidarRetratos();
+    const r = await _shieldExpulsar(jid, [...new Set([...b.ids, ...ids])], { alvoId, bloquear: false });
+    _shieldAnotarRemocao(b, jid, r, { reentrada: true });
+    console.log('[SHIELD] ' + (ddi ? 'DDI +' + ddi + ' proibido: ' : 'Lista de bloqueio: ') + (b.tel || b.ids[0]) + ' entrou em ' + nome + ' (visto por ' + apelido + ') · ' + r.feitos);
+    registrarAlerta({ nivel: 'atencao', origem: 'shield', chave: 'shield:reentrada:' + chave, janelaMs: SHIELD_DEDUP_MS,
+      titulo: '🛡 Shield · ' + (ddi ? 'DDI +' + ddi + ' (proibido)' : 'bloqueado') + ' entrou em ' + nome,
+      corpo: '🛡 *Shield — ' + (ddi ? 'número com DDI proibido (+' + ddi + ')' : 'número da lista de bloqueio') + ' entrou em grupo*\n\nGrupo: ' + nome
+        + '\nNúmero: ' + (b.tel ? '+' + b.tel : b.ids[0]) + '\nResultado: ' + r.feitos }).catch(() => {});
+  }).catch(e => console.warn('[SHIELD] reentrada: ' + e.message));
+}
+// Metadata fresca de um grupo, repartida entre entradas proximas: rajada de
+// entradas so com LID nao vira rajada de consultas (a varredura pega o resto).
+const _shieldMetaFresca = new Map();   // jid -> { em, p: Promise }
+function _shieldMetaDoGrupo(s, jid) {
+  const m = _shieldMetaFresca.get(jid);
+  if (m && Date.now() - m.em < 30e3) return m.p;
+  const p = s.groupMetadata(jid);
+  _shieldMetaFresca.set(jid, { em: Date.now(), p });
+  return p;
+}
+const _shieldDdiEmAnalise = new Set();   // grupo|id ja na ultima etapa por outra conta
+async function _shieldEntradaDdi(apelido, s, jid, p, ids) {
+  const lid = (p && typeof p === 'object' ? [p.lid, p.id] : [p]).find(v => String(v || '').endsWith('@lid')) || null;
+  const peloLid = async () => {
+    if (!lid) return null;
+    try { return _gmDigitos(await s.signalRepository?.lidMapping?.getPNForLID?.(lid)) || null; } catch (e) { return null; }
+  };
+  let tel = _shieldTelDireto(p) || await peloLid();
+  let part = (p && typeof p === 'object') ? p : null;
+  if (!tel) { await new Promise(r => setTimeout(r, 4000)); tel = await peloLid(); }
+  if (!tel) {
+    const chave = jid + '|' + ids[0];
+    if (_shieldDdiEmAnalise.has(chave)) return;
+    _shieldDdiEmAnalise.add(chave);
+    setTimeout(() => _shieldDdiEmAnalise.delete(chave), 60e3).unref?.();
+    const md = await _shieldMetaDoGrupo(s, jid);
+    part = (md?.participants || []).find(x => _gmIdsParticipante(x).some(n => ids.includes(n))) || null;
+    if (!part) return;
+    tel = _shieldTelDireto(part)
+      || (await _gmParticipantesDe([{ id: apelido, sock: s, mapa: { [jid]: md } }], jid, { participants: [part] }))[0]?.telefone || null;
+  }
+  const ddi = shieldDdiBloqueado(tel);
+  if (!ddi || part?.admin || _shieldEhDaCasa([...ids, tel])) return;
+  // Admin que volta ao grupo: confere no retrato em cache antes de por na lista.
+  try {
+    const md = (await _gmRetrato(s, false))[jid];
+    if ((md?.participants || []).some(x => x.admin && _gmIdsParticipante(x).some(n => n === tel || ids.includes(n)))) return;
+  } catch (e) {}
+  const b = shieldPorNaLista([tel, ...ids], { tel, motivo: 'DDI +' + ddi + ' proibido', grupo: jid, nome: NOMES_GRUPOS.get(jid) || null });
+  _shieldTirarNaEntrada(jid, b, { ids, alvoId: (p && typeof p === 'object') ? p.id : p, apelido });
+}
 function shieldEntradaBloqueada(apelido, s, u) {
   try {
     if (!u || u.action !== 'add' || !String(u.id || '').endsWith('@g.us')) return;
@@ -17110,28 +17256,70 @@ function shieldEntradaBloqueada(apelido, s, u) {
     if (!cfg.ativo || cfg.modo !== 'protect' || shieldModoDe(u.id) === 'off') return;
     if (!censoAlvos().includes(u.id)) return;
     for (const p of (u.participants || [])) {
-      const ids = (p && typeof p === 'object') ? [p.id, p.lid, p.jid, p.phoneNumber].map(_gmDigitos).filter(Boolean) : [_gmDigitos(p)].filter(Boolean);
+      const ids = _shieldIdsDoEvento(p);
+      if (!ids.length) continue;
       const b = shieldNaLista(ids);
-      if (!b) continue;
-      const chave = u.id + '|' + b.ids[0];
-      if ((_shieldEntradasVistas.get(chave) || 0) > Date.now() - SHIELD_DEDUP_MS) continue;
-      _shieldEntradasVistas.set(chave, Date.now());
-      const nome = NOMES_GRUPOS.get(u.id) || u.id;
-      const alvoId = (p && typeof p === 'object') ? p.id : p;
-      _shieldFila = _shieldFila.then(async () => {
-        await new Promise(r => setTimeout(r, 4000));   // o retrato do grupo precisa ver a entrada
-        _gmInvalidarRetratos();
-        const r = await _shieldExpulsar(u.id, [...new Set([...b.ids, ...ids])], { alvoId, bloquear: false });
-        b.removidoDe = [...(b.removidoDe || []), { grupo: u.id, nome, em: new Date().toISOString(), por: r.por, acao: r.feitos, reentrada: true }].slice(-50);
-        _shieldSalvar();
-        console.log('[SHIELD] Lista de bloqueio: ' + (b.tel || b.ids[0]) + ' entrou em ' + nome + ' (visto por ' + apelido + ') · ' + r.feitos);
-        registrarAlerta({ nivel: 'atencao', origem: 'shield', chave: 'shield:reentrada:' + chave, janelaMs: SHIELD_DEDUP_MS,
-          titulo: '🛡 Shield · bloqueado entrou em ' + nome,
-          corpo: '🛡 *Shield — número da lista de bloqueio entrou em grupo*\n\nGrupo: ' + nome + '\nNúmero: ' + (b.tel ? '+' + b.tel : b.ids[0]) + '\nResultado: ' + r.feitos }).catch(() => {});
-      }).catch(e => console.warn('[SHIELD] reentrada: ' + e.message));
+      if (b) { _shieldTirarNaEntrada(u.id, b, { ids, alvoId: (p && typeof p === 'object') ? p.id : p, apelido }); continue; }
+      // Assincrono: resolver o telefone nao pode segurar o handler do evento.
+      if (cfg.ddisBloqueados?.length) _shieldEntradaDdi(apelido, s, u.id, p, ids).catch(e => console.warn('[SHIELD] DDI na entrada: ' + e.message));
     }
   } catch (e) { console.warn('[SHIELD] Erro no evento de entrada:', e.message); }
 }
+// Varredura de seguranca: pega quem entrou com o servidor fora do ar ou cujo
+// telefone nao foi resolvido na hora. Le o retrato em cache dos grupos.
+const SHIELD_DDI_MAX_RODADA = 10;
+const SHIELD_DDI_REPETIR_MS = 24 * 3600e3;   // remocao que falhou: so tenta de novo no dia seguinte
+async function shieldVarrerDdi() {
+  const cfg = _shieldIntrusoCfg();
+  if (shieldVarrerDdi.rodando || !cfg.ativo || cfg.modo !== 'protect' || !cfg.ddisBloqueados?.length) return null;
+  shieldVarrerDdi.rodando = true;
+  const removidos = [], falhas = [];
+  try {
+    const s = _shieldCarregar();
+    const agora = Date.now();
+    s.ddiFalhas = Object.fromEntries(Object.entries(s.ddiFalhas || {}).filter(([, t]) => agora - t < SHIELD_DDI_REPETIR_MS));
+    const retratos = await _gmRetratos(false);
+    let tentativas = 0;
+    fora: for (const jid of censoAlvos()) {
+      if (shieldModoDe(jid) === 'off' || _sg().grupos[jid]?.suspenso) continue;
+      const md = _gmMeta(retratos, jid);
+      if (!md) continue;
+      const nome = NOMES_GRUPOS.get(jid) || md.subject || jid;
+      for (const m of await _gmParticipantesDe(retratos, jid, md)) {
+        const ddi = shieldDdiBloqueado(m.telefone);
+        if (!ddi || m.admin || m.conta) continue;
+        const ids = [m.telefone, m.lid, _gmDigitos(m.id)].filter(Boolean);
+        if (_shieldEhDaCasa(ids) || s.ddiFalhas[jid + '|' + m.telefone]) continue;
+        if (tentativas >= SHIELD_DDI_MAX_RODADA) break fora;
+        tentativas++;
+        const b = shieldPorNaLista(ids, { tel: m.telefone, motivo: 'DDI +' + ddi + ' proibido', grupo: jid, nome });
+        const r = await new Promise(ok => {
+          _shieldFila = _shieldFila.then(() => _shieldExpulsar(jid, b.ids, { alvoId: m.id, bloquear: false }))
+            .then(ok, e => ok({ por: null, feitos: 'falhou: ' + e.message }));
+        });
+        if (/teto diario/.test(r.feitos)) { console.warn('[SHIELD] Varredura de DDI parou: ' + r.feitos); break fora; }
+        const ok = /\bremoveu\b|ja nao estava/.test(r.feitos);
+        if (!ok) s.ddiFalhas[jid + '|' + m.telefone] = Date.now();
+        (ok ? removidos : falhas).push('+' + m.telefone + ' em ' + nome + (ok ? '' : ' (' + r.feitos + ')'));
+        _shieldAnotarRemocao(b, jid, r, { varredura: true });
+        console.log('[SHIELD] Varredura DDI +' + ddi + ': ' + m.telefone + ' em ' + nome + ' · ' + r.feitos);
+        if (_sg().grupos[jid]?.suspenso) break;   // a propria remocao revelou a suspensao
+      }
+    }
+    if (removidos.length || falhas.length) {
+      registrarAlerta({ nivel: 'atencao', origem: 'shield', chave: 'shield:varredura-ddi', janelaMs: 0,
+        titulo: '🛡 Shield · DDI proibido: ' + removidos.length + ' removido(s), ' + falhas.length + ' falha(s)',
+        corpo: '🛡 *Shield — varredura de DDI proibido*' + (removidos.length ? '\n\nRemovidos:\n• ' + removidos.join('\n• ') : '')
+          + (falhas.length ? '\n\nNão consegui remover:\n• ' + falhas.join('\n• ') : '') }).catch(() => {});
+    }
+    return { removidos: removidos.length, falhas: falhas.length };
+  } finally { shieldVarrerDdi.rodando = false; }
+}
+function _shieldTickDdi() {
+  const h = horaSP();
+  if (h >= 8 && h < 22) shieldVarrerDdi().catch(e => console.warn('[SHIELD] Varredura de DDI falhou: ' + e.message));
+}
+setTimeout(() => { _shieldTickDdi(); setInterval(_shieldTickDdi, 3600e3).unref?.(); }, 10 * 60e3).unref?.();
 app.get('/shield/lista-bloqueio', (req, res) => {
   _shieldIntrusoCfg();
   const s = _shieldCarregar();
@@ -17153,13 +17341,17 @@ app.post('/shield/lista-bloqueio', (req, res) => {
   _shieldFila = _shieldFila.then(() => _shieldVarrerOutrosGrupos(reg, null)).catch(() => {});
   res.json({ ok: true, item: reg });
 });
-// POST /shield/intruso/config {ativo?, modo?:'protect'|'observe', tetoDia?, varrerOutrosGrupos?}
+// POST /shield/intruso/config {ativo?, modo?:'protect'|'observe', tetoDia?, varrerOutrosGrupos?, ddisBloqueados?:['57']}
 app.post('/shield/intruso/config', (req, res) => {
   const cfg = _shieldIntrusoCfg(); const b = req.body || {};
   if (typeof b.ativo === 'boolean') cfg.ativo = b.ativo;
   if (b.modo === 'protect' || b.modo === 'observe') cfg.modo = b.modo;
   if (Number.isFinite(+b.tetoDia) && +b.tetoDia >= 0) cfg.tetoDia = Math.min(500, +b.tetoDia);
   if (typeof b.varrerOutrosGrupos === 'boolean') cfg.varrerOutrosGrupos = b.varrerOutrosGrupos;
+  // DDIs proibidos (so digitos, 1 a 4); 55 nunca entra; lista vazia desliga.
+  if (Array.isArray(b.ddisBloqueados)) {
+    cfg.ddisBloqueados = [...new Set(b.ddisBloqueados.map(x => String(x).trim()).filter(x => /^[1-9]\d{0,3}$/.test(x) && !x.startsWith('55') && x !== '5'))].slice(0, 50);
+  }
   _shieldSalvar(); res.json({ ok: true, intruso: cfg });
 });
 
@@ -17547,6 +17739,7 @@ async function _gmRodarParticipante(j, { acao, digitos, partId, pedidos, contato
       _gmMarcarAcao(exec.id, acao, digitos || partId, nome, stt || '?');
       if (stt === '200') {
         j.feitos++;
+        sgGrupoVivo(jid, 'ação feita', exec.id);
         push({ estado: 'ok', por: exec.id, detalhe: { add: 'incluido', remove: 'removido', promote: 'agora e admin', demote: 'deixou de ser admin' }[acao] });
         if (acao === 'add') _gmContarAdicao(exec.id, digitos);
         if (soTico && acao === 'remove') _gmContarRemocaoTico(exec.id);
@@ -17600,6 +17793,7 @@ async function _gmRodarParticipante(j, { acao, digitos, partId, pedidos, contato
       }
     } catch (e) {
       j.falhas++; push({ estado: 'falha', por: exec.id, detalhe: e.message });
+      if (sgErroDeSuspensao(e.message)) sgMarcarSuspensao(jid, true, { fonte: 'erro', detalhe: e.message, conta: exec.id });
       if (!viva(exec)) {
         return _gmFimJob(j, 'a conta ' + exec.id + ' caiu no meio da tarefa — parei aqui. Confira a conexao dela antes de tentar de novo.');
       }
@@ -18556,6 +18750,7 @@ function _faAdiarGrupo(p, detalhe) {
 }
 // Grupo suspenso no meio da adesao: pausa a fila e avisa o operador (alerta grave).
 async function _faGrupoSuspenso(p, detalhe) {
+  if (p.jid && sgErroDeSuspensao(detalhe)) sgMarcarSuspensao(p.jid, true, { fonte: 'erro', detalhe, conta: p.por || p.alvo });
   const anterior = _fa().passos.filter(x => x !== p && x.jid && x.jid === p.jid && x.em && x.estado === 'ok')
     .sort((a, b) => Date.parse(b.em) - Date.parse(a.em))[0];
   const hora = (iso) => new Date(iso).toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' });
@@ -18697,6 +18892,7 @@ async function _faTick() {
       }
       _faSalvar();
       console.log('[FILA-ADESAO] ' + p.tipo + ' ' + p.alvo + ' em "' + (p.nome || p.jid || p.link) + '": ' + res.estado + ' — ' + res.detalhe + (res.por ? ' (por ' + res.por + ')' : ''));
+      if (res.estado === 'ok' && p.jid) sgGrupoVivo(p.jid, 'adesão feita', res.por || p.alvo);
       if (res.estado === 'falha' && FA_RE_GROWTH_LOCK.test(String(res.detalhe || ''))) _faAdiarGrupo(p, res.detalhe);
       else if (res.estado === 'falha' && FA_RE_GRUPO_SUSPENSO.test(String(res.detalhe || ''))) { await _faGrupoSuspenso(p, res.detalhe); return; }
 
@@ -30010,6 +30206,11 @@ const SG_CONFIRMACAO_MS     = 4 * 60e3;
 const SG_FORCADA_MIN_MS     = 10 * 60e3;       // teto de leituras forcadas disparadas por evento
 const SG_QUEDA_PCT          = 0.20;            // queda de membros em 24h que vira alerta
 const SG_QUEDA_MIN_ABS      = 20;              // ...e no minimo esta quantidade (grupo pequeno nao vira ruido)
+// 19/12/2026: um grupo suspenso caiu 11% num dia sem alarme. Grupo de 50+
+// membros tambem alerta com queda menor.
+const SG_QUEDA_LEVE_PCT     = 0.08;
+const SG_QUEDA_LEVE_MIN     = 50;
+const SG_SUSPENSO_LIMPAR_MS = 3600e3;          // marcacao por leitura/erro: ausencia do sinal so limpa apos 1h
 const SG_REAVISO_SUMIDO_MS  = 24 * 3600e3;
 const SG_REAVISO_QUEDA_MS   = 12 * 3600e3;
 const SG_REAVISO_CONTA_MS   = 12 * 3600e3;
@@ -30059,6 +30260,110 @@ function _sgContaFixa(jid) {
     const { ativo, mapa } = numerosGrupo();
     return (ativo && mapa[jid]) ? mapa[jid] : null;
   } catch (e) { return null; }
+}
+
+// ── GRUPO SUSPENSO PELO WHATSAPP (23/12/2026) ────────────────────────────────
+// Em 19/12/2026 o WhatsApp suspendeu um grupo de destino e nada avisou: grupo
+// suspenso continua legivel, entao nunca "some". O protocolo tem sinal proprio
+// que o Baileys descarta: <suspended/> no no <group> e a notificacao w:gp2 com
+// <suspended/> / <unsuspended/>. Tres fontes: 'aviso' (notificacao), 'leitura'
+// (varredura) e 'erro' (acao recusada com locked/suspended — so provavel).
+// <locked/> na metadata e "so admins editam", NAO e suspensao.
+function sgErroDeSuspensao(msg) {
+  const m = String(msg || '');
+  return !FA_RE_GROWTH_LOCK.test(m) && FA_RE_GRUPO_SUSPENSO.test(m);
+}
+function sgMarcarSuspensao(jid, suspenso, { fonte = 'leitura', detalhe = null, conta = null, em = Date.now() } = {}) {
+  try {
+    if (!_sgAlvos().includes(jid)) return false;
+    const st = _sg();
+    const reg = st.grupos[jid] || (st.grupos[jid] = { estado: 'novo' });
+    const atual = reg.suspenso || null;
+    const quando = (ms) => new Date(ms).toLocaleString('pt-BR', { timeZone: TZ_SP, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    const nome = _sgNome(jid, reg);
+    if (suspenso) {
+      if (atual) {
+        // Varias contas veem o mesmo evento: um aviso so. A fonte firme substitui a provavel.
+        const peso = { erro: 0, leitura: 1, aviso: 2 };
+        if ((peso[fonte] ?? 0) > (peso[atual.fonte] ?? 0)) { atual.fonte = fonte; atual.detalhe = detalhe ? String(detalhe).slice(0, 160) : atual.detalhe; _sgSalvar(); }
+        return false;
+      }
+      reg.suspenso = { em: new Date(em).toISOString(), fonte, detalhe: detalhe ? String(detalhe).slice(0, 160) : null };
+      _sgSalvar();
+      const provavel = fonte === 'erro';
+      console.warn('[SENTINELA] Grupo suspenso (' + fonte + ', visto por ' + (conta || '?') + '): ' + nome);
+      _avisarOperador('🚨 *Grupo SUSPENSO pelo WhatsApp*: "' + nome + '"' + (provavel ? ' (provável suspensão)' : '') + '\n\n'
+        + 'Operação: ' + _sgOperacao(jid) + ' · ' + (reg.membros ?? '?') + ' membros\n'
+        + 'Quando: ' + quando(em) + ' · visto por ' + (conta || '?') + '\n'
+        + (provavel ? 'Provável suspensão: o WhatsApp recusou uma ação no grupo com "' + String(detalhe || '').slice(0, 80) + '". Confirme no celular.\n' : '')
+        + '\nO que fazer:\n1) Abra o grupo no celular e toque em pedir análise.\n'
+        + '2) Tire o grupo dos destinos e do rodízio e divulgue outro grupo.',
+        { critico: true, chave: 'grupo-suspenso:' + jid }).catch(() => {});
+      return true;
+    }
+    if (!atual) return false;
+    reg.suspenso = null;
+    _sgSalvar();
+    console.log('[SENTINELA] Grupo reativado (' + fonte + '): ' + nome + (detalhe ? ' — ' + detalhe : ''));
+    _avisarOperador('✅ Grupo reativado: "' + nome + '" (' + _sgOperacao(jid) + ')\n\n'
+      + 'Estava marcado como suspenso desde ' + quando(Date.parse(atual.em)) + '.' + (detalhe ? ' Sinal: ' + detalhe + '.' : ''),
+      { chave: 'grupo-reativado:' + jid }).catch(() => {});
+    return true;
+  } catch (e) { console.error('[SENTINELA] Erro ao marcar suspensao:', e.message); return false; }
+}
+// Prova de que o grupo funciona (entrada de membro ou acao aceita) DEPOIS da marcacao: limpa qualquer fonte.
+function sgGrupoVivo(jid, motivo, conta = null, em = Date.now()) {
+  try {
+    const s = _sg().grupos[jid]?.suspenso;
+    if (s && em > Date.parse(s.em)) sgMarcarSuspensao(jid, false, { fonte: 'aviso', detalhe: motivo, conta, em });
+  } catch (e) {}
+}
+// No bruto da notificacao w:gp2. Conta que reconecta recebe avisos atrasados: o
+// horario do proprio aviso (attrs.t) impede que um antigo desfaca um mais novo.
+function sgNotificacaoGrupo(apelido, node) {
+  try {
+    const jid = String(node?.attrs?.from || '');
+    if (!jid.endsWith('@g.us')) return;
+    const em = (Number(node.attrs.t) || 0) * 1000 || Date.now();
+    const suspenso = !!getBinaryNodeChild(node, 'suspended');
+    if (suspenso || getBinaryNodeChild(node, 'unsuspended')) {
+      if (!_sgAlvos().includes(jid)) return;
+      const reg = _sg().grupos[jid] || (_sg().grupos[jid] = { estado: 'novo' });
+      if (em < (reg.suspensaoAvisoEm || 0)) return;
+      reg.suspensaoAvisoEm = em;
+      sgMarcarSuspensao(jid, suspenso, { fonte: 'aviso', detalhe: suspenso ? 'aviso do WhatsApp' : 'aviso de reativação do WhatsApp', conta: apelido, em });
+      return;
+    }
+    if (getBinaryNodeChild(node, 'add')) sgGrupoVivo(jid, 'entrada de membro', apelido, em);
+  } catch (e) { console.error('[SENTINELA] Erro no aviso de grupo:', e.message); }
+}
+// UMA consulta crua por varredura, por uma conta so (tico de preferencia): o
+// groupFetchAllParticipating descarta o <suspended/>. Falha = so log.
+async function _sgLerSuspensos(contas) {
+  const c = contas.find(x => /^tico-/i.test(x.id)) || contas[0];
+  if (!c) return;
+  try {
+    const r = await c.sock.query({ tag: 'iq', attrs: { to: '@g.us', xmlns: 'w:g2', type: 'get' },
+      content: [{ tag: 'participating', attrs: {}, content: [] }] });
+    const grupos = getBinaryNodeChildren(getBinaryNodeChild(r, 'groups'), 'group');
+    let n = 0;
+    for (const g of grupos) {
+      const id = String(g?.attrs?.id || '');
+      if (!id) continue;
+      const jid = id.includes('@') ? id : id + '@g.us';
+      if (getBinaryNodeChild(g, 'suspended')) {
+        n++;
+        sgMarcarSuspensao(jid, true, { fonte: 'leitura', detalhe: 'leitura dos grupos', conta: c.id });
+      } else {
+        const s = _sg().grupos[jid]?.suspenso;
+        // Aviso do WhatsApp so cai com <unsuspended/> (ou prova de vida).
+        if (s && s.fonte !== 'aviso' && Date.now() - Date.parse(s.em) > SG_SUSPENSO_LIMPAR_MS) {
+          sgMarcarSuspensao(jid, false, { fonte: 'leitura', detalhe: 'a leitura dos grupos não mostra mais suspensão', conta: c.id });
+        }
+      }
+    }
+    console.log('[SENTINELA] Suspensos lidos por ' + c.id + ': ' + n + ' de ' + grupos.length + ' grupo(s).');
+  } catch (e) { console.warn('[SENTINELA] Leitura de suspensos por ' + c.id + ' falhou: ' + e.message); }
 }
 
 async function sgVarrer(opcoes = {}) {
@@ -30119,7 +30424,8 @@ async function sgVarrer(opcoes = {}) {
           const max24 = Math.max(...reg.hist.filter(p => agora - p.t < 24 * 3600e3).map(p => p.n));
           const queda = max24 - n;
           reg.queda24h = max24 > 0 ? +(queda / max24).toFixed(3) : 0;
-          if (queda >= SG_QUEDA_MIN_ABS && queda >= max24 * SG_QUEDA_PCT
+          if (((queda >= SG_QUEDA_MIN_ABS && queda >= max24 * SG_QUEDA_PCT)
+              || (max24 >= SG_QUEDA_LEVE_MIN && queda >= max24 * SG_QUEDA_LEVE_PCT))
               && agora - (reg.quedaAvisoEm || 0) > SG_REAVISO_QUEDA_MS) {
             reg.quedaAvisoEm = agora;
             resumo.quedas.push(jid);
@@ -30194,6 +30500,8 @@ async function sgVarrer(opcoes = {}) {
           { critico: true }).catch(() => {});
       }
     }
+
+    await _sgLerSuspensos(confiaveis);
 
     st.ultimaVarreduraEm = new Date(agora).toISOString();
     _sgSalvar();
@@ -30301,6 +30609,7 @@ app.get('/grupos/saude', (req, res) => {
       ultimoVistoEm: r.ultimoVistoEm || null, contas: r.contas || [],
       contaFixa: _sgContaFixa(jid), membros: r.membros ?? null,
       queda24h: r.queda24h ?? 0,
+      suspenso: r.suspenso || null,
       semVerHa: r.ultimoVistoEm ? Math.round((agora - new Date(r.ultimoVistoEm).getTime()) / 60000) : null,
     };
   });
@@ -30313,6 +30622,7 @@ app.get('/grupos/saude', (req, res) => {
       total: grupos.length,
       sumidos: grupos.filter(g => g.estado === 'sumido').length,
       desconhecidos: grupos.filter(g => g.estado === 'desconhecido').length,
+      suspensos: grupos.filter(g => g.suspenso).length,
       comQueda: grupos.filter(g => g.queda24h >= SG_QUEDA_PCT).length,
     },
     grupos,
