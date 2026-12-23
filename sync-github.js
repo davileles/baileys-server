@@ -106,6 +106,10 @@ export const NOMES_SINCRONIZAVEIS = new Set([
   // Captura Tica (sessoes-afiliados.js, 15/12/2026). Lidos pelo coletor de
   // comissoes no GitHub Actions. Segredo: so no repo PRIVADO de dados.
   'sessoes_afiliados.json',
+  // Resultado da fila de comandos de grupos (23/12/2026). O arquivo de entrada
+  // comandos_grupos.json e escrito por fora (sessao/operador) e so LIDO pelo
+  // servidor, por isso nao entra na lista.
+  'comandos_grupos_resultado.json',
 ]);
 
 // Compat: modulos antigos listam Object.keys() daqui; e a visao da RAIZ.

@@ -227,6 +227,8 @@
         "function sgMarcarSuspensao",
         "function sgNotificacaoGrupo",
         "app.get('/shield/lista-bloqueio'",
+        "function processarComandosGrupos",
+        "app.get('/shield/comandos'",
         "function silencioUtilMs",
         "function travasAtivas",
         "function waEnvioEstadoConta",

@@ -17320,6 +17320,189 @@ function _shieldTickDdi() {
   if (h >= 8 && h < 22) shieldVarrerDdi().catch(e => console.warn('[SHIELD] Varredura de DDI falhou: ' + e.message));
 }
 setTimeout(() => { _shieldTickDdi(); setInterval(_shieldTickDdi, 3600e3).unref?.(); }, 10 * 60e3).unref?.();
+// ── FILA DE COMANDOS DE GRUPOS (23/12/2026) ──────────────────────────────────
+// Desde 23/12 as rotas de gestao de grupos exigem login, e a sessao de trabalho
+// nao tem a chave. Aqui a autorizacao passa a ser o acesso de ESCRITA ao repo
+// privado de dados: quem escreve la deixa o comando em tsp/comandos_grupos.json
+// e o servidor le a cada 90 s. Formato:
+//   { "comandos": [ { "id": "c-20261223-01", "criadoEm": "<ISO>", "acao": "...", ...campos } ] }
+// Lista fechada de acoes (CG_ACOES); cada id executa uma vez e vale 24 h.
+// Remocao sai so pelos ticos, via Shield (nunca pela principal), e respeita o
+// teto diario do Shield. Sem tico conectado, o comando espera a proxima rodada.
+// Kill switch: COMANDOS_GRUPOS=0.
+const CG_ARQUIVO_ENTRADA = 'tsp/comandos_grupos.json';
+const CG_RESULTADO_NOME = 'comandos_grupos_resultado.json';
+const CG_RESULTADO_PATH = SESSAO_DIR + '/' + CG_RESULTADO_NOME;
+const CG_INTERVALO_MS = 90 * 1000;
+const CG_VALIDADE_MS = 24 * 3600 * 1000;
+const CG_MAX_POR_RODADA = 5;
+const CG_MAX_RESULTADOS = 200;
+const CG_ACOES = new Set(['bloquear-numero', 'desbloquear-numero', 'ddi-proibir', 'ddi-liberar', 'remover-de-grupo']);
+const CG_ACOES_REMOVEM = new Set(['bloquear-numero', 'ddi-proibir', 'remover-de-grupo']);
+let _cg = null;
+let _cgUltimoAvisoLeitura = 0;
+const _cgAvisados = new Set();   // ids ja avisados no log (id invalido ou aguardando conta)
+function _cgCarregar() {
+  if (_cg) return _cg;
+  try { _cg = existsSync(CG_RESULTADO_PATH) ? JSON.parse(readFileSync(CG_RESULTADO_PATH, 'utf-8')) : null; }
+  catch (e) { console.warn('[COMANDOS] resultado ilegivel, recomecando: ' + e.message); _cg = null; }
+  if (!_cg || typeof _cg !== 'object') _cg = { atualizadoEm: null, resultados: [] };
+  if (!Array.isArray(_cg.resultados)) _cg.resultados = [];
+  return _cg;
+}
+function _cgSalvar() {
+  try {
+    escreverAtomico(CG_RESULTADO_PATH, JSON.stringify(_cgCarregar(), null, 2), 'utf-8');
+    agendarPush(CG_RESULTADO_NOME);
+  } catch (e) { console.warn('[COMANDOS] Falha ao gravar resultado: ' + e.message); }
+}
+// So digitos do id, dentro da faixa de tamanho; null = invalido.
+function _cgNumero(v, min, max) {
+  const n = String(v ?? '').split(':')[0].split('@')[0].replace(/\D/g, '');
+  return n.length >= min && n.length <= max ? n : null;
+}
+// Mesma regra de POST /shield/intruso/config: 1 a 4 digitos, 55 nunca entra.
+function _cgDdiValido(v) {
+  const x = String(v ?? '').trim();
+  return /^[1-9]\d{0,3}$/.test(x) && !x.startsWith('55') && x !== '5' ? x : null;
+}
+function _cgComandoVigente(c, agora) {
+  const t = Date.parse(c?.criadoEm);
+  return Number.isFinite(t) && t - agora <= 10 * 60 * 1000 && agora - t < CG_VALIDADE_MS;
+}
+function _cgAvisarUmaVez(chave, texto) {
+  if (_cgAvisados.has(chave)) return;
+  _cgAvisados.add(chave);
+  console.warn('[COMANDOS] ' + texto);
+}
+// Executa um comando ja validado. Devolve { ok, detalhe, dados? }.
+async function _cgExecutar(c) {
+  const NUMERO_INVALIDO = { ok: false, detalhe: 'numero invalido — informe com DDI e DDD' };
+  if (c.acao === 'bloquear-numero') {
+    const numero = _cgNumero(c.numero, 10, 15);
+    if (!numero) return NUMERO_INVALIDO;
+    const lid = c.lid ? _cgNumero(c.lid, 10, 20) : null;
+    if (c.lid && !lid) return { ok: false, detalhe: 'lid invalido' };
+    const ids = [numero, lid].filter(Boolean);
+    if (_shieldEhDaCasa(ids)) return { ok: false, detalhe: 'numero da casa — recusado' };
+    const inicioDoComando = Date.now();
+    const reg = shieldPorNaLista(ids, { tel: numero, motivo: String(c.motivo || 'fila de comandos').slice(0, 200) });
+    await new Promise(ok => {
+      _shieldFila = _shieldFila.then(() => _shieldVarrerOutrosGrupos(reg, null))
+        .then(ok, e => { console.warn('[COMANDOS] varredura falhou: ' + e.message); ok(); });
+    });
+    // removidoDe do Shield guarda tambem a tentativa que falhou: separa as duas.
+    const removidos = [], falhas = [];
+    for (const x of (reg.removidoDe || []).filter(x => Date.parse(x.em) >= inicioDoComando)) {
+      (/\bremoveu\b|ja nao estava/.test(String(x.acao || '')) ? removidos : falhas)
+        .push({ grupo: x.grupo, nome: x.nome, por: x.por, acao: x.acao });
+    }
+    return { ok: !falhas.length,
+      detalhe: 'na lista de bloqueio; removido de ' + removidos.length + ' grupo(s)'
+        + (falhas.length ? '; ' + falhas.length + ' tentativa(s) sem sucesso (segue na lista de bloqueio)' : ''),
+      dados: { ids: reg.ids, removidoDe: removidos, falhas } };
+  }
+  if (c.acao === 'desbloquear-numero') {
+    const num = _cgNumero(c.numero, 10, 15);
+    if (!num) return NUMERO_INVALIDO;
+    _shieldIntrusoCfg();
+    const s = _shieldCarregar();
+    const antes = s.listaBloqueio.length;
+    s.listaBloqueio = s.listaBloqueio.filter(x => !(x.ids || []).includes(num) && x.tel !== num);
+    _shieldSalvar();
+    return { ok: true, detalhe: 'removidos da lista: ' + (antes - s.listaBloqueio.length) };
+  }
+  if (c.acao === 'ddi-proibir' || c.acao === 'ddi-liberar') {
+    const ddi = _cgDdiValido(c.ddi);
+    if (!ddi) return { ok: false, detalhe: 'ddi invalido (55 nunca entra)' };
+    const cfg = _shieldIntrusoCfg();
+    if (c.acao === 'ddi-liberar') {
+      cfg.ddisBloqueados = (cfg.ddisBloqueados || []).filter(x => x !== ddi);
+      _shieldSalvar();
+      return { ok: true, detalhe: 'DDI +' + ddi + ' liberado', dados: { ddisBloqueados: cfg.ddisBloqueados } };
+    }
+    cfg.ddisBloqueados = [...new Set([...(cfg.ddisBloqueados || []), ddi])].slice(0, 50);
+    _shieldSalvar();
+    let detalhe = 'DDI +' + ddi + ' proibido; varredura na proxima janela (8h-22h)';
+    if (horaSP() >= 8 && horaSP() < 22) {
+      const v = await shieldVarrerDdi();
+      detalhe = 'DDI +' + ddi + ' proibido; varredura agora: '
+        + (v ? v.removidos + ' removido(s), ' + v.falhas + ' falha(s)' : 'nao rodou (ja em andamento ou Shield em observe)')
+        + '; segue de hora em hora';
+    }
+    return { ok: true, detalhe, dados: { ddisBloqueados: cfg.ddisBloqueados } };
+  }
+  if (c.acao === 'remover-de-grupo') {
+    const jid = typeof c.jid === 'string' ? c.jid.trim() : '';
+    if (!jid.endsWith('@g.us')) return { ok: false, detalhe: 'jid invalido — informe o grupo (...@g.us)' };
+    const ids = [_cgNumero(c.numero, 10, 15), _cgNumero(c.lid, 10, 20)].filter(Boolean);
+    if (!ids.length) return { ok: false, detalhe: 'informe numero (com DDI e DDD) ou lid valido' };
+    if (_shieldEhDaCasa(ids)) return { ok: false, detalhe: 'numero da casa — recusado' };
+    const r = await new Promise(ok => {
+      _shieldFila = _shieldFila.then(() => _shieldExpulsar(jid, ids, { bloquear: false }))
+        .then(ok, e => ok({ por: null, feitos: 'falhou: ' + e.message }));
+    });
+    return { ok: /\bremoveu\b|ja nao estava/.test(r.feitos), detalhe: (NOMES_GRUPOS.get(jid) || jid) + ' · ' + r.feitos, dados: { por: r.por } };
+  }
+  return { ok: false, detalhe: 'acao desconhecida' };
+}
+async function processarComandosGrupos() {
+  if (process.env.COMANDOS_GRUPOS === '0' || processarComandosGrupos.rodando) return;
+  processarComandosGrupos.rodando = true;
+  try {
+    let dados;
+    try { dados = await lerJsonDoRepoDados(CG_ARQUIVO_ENTRADA); }
+    catch (e) {
+      const silencioso = e.message === 'HTTP 404' || e.message === 'GITHUB_TOKEN ausente';
+      if (!silencioso && Date.now() - _cgUltimoAvisoLeitura > 30 * 60 * 1000) {
+        _cgUltimoAvisoLeitura = Date.now();
+        console.warn('[COMANDOS] Leitura falhou: ' + e.message);
+      }
+      return;
+    }
+    const lista = Array.isArray(dados?.comandos) ? dados.comandos : [];
+    const feitos = new Set(_cgCarregar().resultados.map(r => r.id));
+    let processados = 0;
+    for (const c of lista) {
+      if (processados >= CG_MAX_POR_RODADA) break;
+      const id = c?.id;
+      if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{4,60}$/.test(id)) {
+        const mostra = String(id).slice(0, 60);
+        _cgAvisarUmaVez('invalido:' + mostra, 'comando ignorado, id invalido: ' + JSON.stringify(mostra));
+        continue;
+      }
+      if (feitos.has(id)) continue;
+      const acao = String(c.acao || '').slice(0, 40);
+      let r;
+      if (!CG_ACOES.has(c.acao)) r = { ok: false, detalhe: 'acao desconhecida' };
+      else if (!_cgComandoVigente(c, Date.now())) r = { ok: false, detalhe: 'comando vencido ou sem criadoEm valido (validade de 24 h)' };
+      else if (CG_ACOES_REMOVEM.has(c.acao) && _gaCandidatosExecutor(TENANT_PADRAO, '__shield__')
+        .filter(x => x.id !== 'principal' || _shieldCarregar().permitirPrincipal).length === 0) {   // mesmo filtro do _shieldExecutorDoGrupo
+        _cgAvisarUmaVez('espera:' + id, '#' + id + ' aguardando conta conectada');
+        continue;   // sem resultado: tenta de novo na proxima rodada, ate vencer
+      } else {
+        try { r = await _cgExecutar(c); }
+        catch (e) { r = { ok: false, detalhe: 'erro: ' + e.message }; }
+      }
+      processados++;
+      feitos.add(id);
+      const est = _cgCarregar();
+      est.resultados.unshift({ id, acao, em: new Date().toISOString(), ok: r.ok, detalhe: r.detalhe, dados: r.dados });
+      est.resultados = est.resultados.slice(0, CG_MAX_RESULTADOS);
+      est.atualizadoEm = new Date().toISOString();
+      _cgSalvar();
+      console.log('[COMANDOS] #' + id + ' ' + acao + ' → ' + (r.ok ? 'ok' : 'FALHOU') + ' · ' + r.detalhe);
+      registrarAlerta({ nivel: 'info', origem: 'comandos-grupos', chave: 'comandos-grupos:' + id, janelaMs: 0,
+        titulo: '🛡 Comando de grupos: ' + acao, corpo: r.detalhe }).catch(() => {});
+    }
+  } finally { processarComandosGrupos.rodando = false; }
+}
+setTimeout(() => {
+  processarComandosGrupos().catch(e => console.warn('[COMANDOS] ' + e.message));
+  setInterval(() => processarComandosGrupos().catch(e => console.warn('[COMANDOS] ' + e.message)), CG_INTERVALO_MS).unref?.();
+}, 45 * 1000).unref?.();
+app.get('/shield/comandos', (req, res) => res.json({ ok: true, ativo: process.env.COMANDOS_GRUPOS !== '0', entrada: CG_ARQUIVO_ENTRADA, ..._cgCarregar() }));
+
 app.get('/shield/lista-bloqueio', (req, res) => {
   _shieldIntrusoCfg();
   const s = _shieldCarregar();
