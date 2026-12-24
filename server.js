@@ -2839,7 +2839,9 @@ async function enviarMensagem(destino, conteudo, tentativa = 0, opcoes = {}) {
   // Marca d'agua: so na primeira passada. O retry mais abaixo se rechama com
   // `tentativa + 1` e o conteudo JA marcado — remarcar empilharia uma faixa
   // sobre a outra a cada reenvio.
-  if (tentativa === 0) conteudo = await conteudoComMarca(destino, conteudo);
+  // `opcoes.semMarca` pula a faixa (capa de post do @davileles divulgada nos
+  // grupos do Tica Promos: a faixa cairia em cima do titulo).
+  if (tentativa === 0 && !opcoes.semMarca) conteudo = await conteudoComMarca(destino, conteudo);
 
   // ── Operador nao-padrao (fase 2.4a): envio SO pela conta DELE. O fallback
   // para a principal (logo abaixo) vale apenas dentro da operacao padrao —
@@ -21853,6 +21855,8 @@ app.get('/seats-alertas/estado', (req, res) => res.json({ ok:true, ...estadoSeat
 //  2) application/json { grupo, legenda, base64, mimetype, nomeArquivo } — concierge
 // O tipo da mensagem e decidido pelo mimetype: image/* vai como imagem com legenda;
 // qualquer outro (PDF, DOCX, XLSX, CSV...) vai como documento com caption e fileName.
+// Campo opcional semMarca (true/'true'/1/'1'): a imagem sai sem a faixa @TICAPROMOS.
+// So vale no envio para um grupo; o multi-grupo ignora.
 const EXT_POR_MIME = {
   'application/pdf': '.pdf',
   'application/msword': '.doc',
@@ -21870,6 +21874,8 @@ const EXT_POR_MIME = {
 async function enviarAnexoHandler(req, res, padraoImagem) {
   // tipoEnvio (nao 'tipo': o nome ja e usado mais abaixo para imagem/documento)
   const { grupo, legenda, base64, mimetype, nomeArquivo, tipo: tipoEnvio, conta } = req.body;
+  // multipart manda string: so estes valores ligam ('false' e '0' nao).
+  const semMarca = [true, 'true', 1, '1'].includes(req.body.semMarca);
   const file = req.file;
   const limpar = () => { try { if (file && existsSync(file.path)) unlinkSync(file.path); } catch(e) {} };
 
@@ -21938,8 +21944,9 @@ async function enviarAnexoHandler(req, res, padraoImagem) {
       if (legenda && String(legenda).trim()) conteudo.caption = legenda;
     }
 
-    await enviarMensagem(grupoId, conteudo, 0, { conta: contaPedida(conta) });
-    console.log('[ANEXO] ' + tipo + ' enviado para ' + grupoId + ' (' + buffer.length + ' bytes' + (nome ? ', ' + nome : '') + ')');
+    await enviarMensagem(grupoId, conteudo, 0, { conta: contaPedida(conta), semMarca });
+    console.log('[ANEXO] ' + tipo + ' enviado para ' + grupoId + ' (' + buffer.length + ' bytes' + (nome ? ', ' + nome : '') + ')'
+      + (semMarca ? ' sem marca' : ''));
     res.json({ ok:true, tipo });
   } catch(err) {
     console.error('[ANEXO] Erro ao enviar anexo:', err.message);
