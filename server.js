@@ -21825,7 +21825,20 @@ app.post('/seats-alertas/email', async (req, res) => {
     console.log('[SEATS-ALERTA] ' + emails.length + ' e-mail(s): ' + r.enviados + ' enviado(s), '
       + r.duplicados + ' repetido(s)' + (r.viaIA ? ', ' + r.viaIA + ' via IA' : '')
       + (r.semLeitura ? ', ' + r.semLeitura + ' sem leitura' : '') + '.');
-    res.json({ ok:true, ...r });
+    // Um registro por descarte: qual alerta foi e por que nao saiu no grupo.
+    for (const d of (r.repetidos || [])) {
+      if (d.motivo === 'alerta-24h') {
+        const quando = new Date(d.avisadoEm).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo',
+          day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).replace(',', '');
+        console.log('[SEATS-ALERTA] Repetido (mesmo alerta em 24 h, avisado em ' + quando + '): ' + d.resumo);
+      } else if (d.motivo === 'lote') {
+        console.log('[SEATS-ALERTA] Repetido (igual a outro do mesmo lote): ' + d.resumo);
+      } else {
+        console.log('[SEATS-ALERTA] Repetido (e-mail já processado, id ' + d.id + '): ' + d.assunto);
+      }
+    }
+    const { repetidos, ...resto } = r;   // so para o log; o Apps Script nao recebe
+    res.json({ ok:true, ...resto });
   } catch (e) {
     console.error('[SEATS-ALERTA] Falha:', e.message);
     res.status(502).json({ ok:false, erro:e.message });

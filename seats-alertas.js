@@ -11,6 +11,7 @@
 //      porque o layout do seats.aero e estavel mas pode mudar sem aviso)
 //   2. descarta o que ja foi avisado: mesmo e-mail (id do Gmail) ou mesmo
 //      alerta/rota/data/cabine/programa/voos/pontos nas ultimas 24 h
+//      (cada descarte volta em `repetidos`, com o motivo, e vai para o log)
 //   3. monta um bloco resumido por alerta e envia ao grupo "Alertas Seats.aero"
 //      na hora (fora da fila de ofertas e da janela 8h-21h), por uma conta de
 //      disparo — a principal fica de reserva
@@ -195,6 +196,14 @@ function chaveAlerta(a) {
     .map(x => String(x ?? '').toLowerCase()).join('|');
 }
 
+// Uma linha curta identificando o alerta, para o log dos descartes.
+function resumoAlerta(a) {
+  const voos = (a.voos || []).map(v => v.voo + ' ' + (v.pontos ?? '?') + ' pts').join('; ');
+  return [(a.origem || '?') + '→' + (a.destino || '?') + ' ' + (a.data || '(sem data)'), a.cabine || '—',
+    nomePrograma(a.programa), voos || '(sem voos)', a.alerta ? '"' + String(a.alerta).slice(0, 80) + '"' : null]
+    .filter(Boolean).join(' · ');
+}
+
 // ── Processamento de um lote vindo do Apps Script ───────────────────────────
 // deps: { enviar(texto) → Promise, extrairIA(system, texto) → Promise<obj|null>, cidades }
 export async function processarEmailsSeats(emails, deps) {
@@ -203,13 +212,17 @@ export async function processarEmailsSeats(emails, deps) {
   limparChavesVencidas(agora);
   const idsVistos = new Set(estado.ids);
   const chavesLote = new Set();
-  const processados = [], blocos = [], novasChaves = [];
+  const processados = [], blocos = [], novasChaves = [], repetidos = [];
   let duplicados = 0, viaIA = 0, semLeitura = 0;
 
   for (const e of lista) {
     const id = String(e?.id || '').slice(0, 64);
     if (!id) continue;
-    if (idsVistos.has(id)) { processados.push(id); duplicados++; continue; }
+    if (idsVistos.has(id)) {
+      processados.push(id); duplicados++;
+      repetidos.push({ motivo: 'email', id, assunto: String(e.assunto || '').slice(0, 120) });
+      continue;
+    }
 
     const texto = htmlParaTexto(e.html) || String(e.texto || '').replace(/\s+/g, ' ');
     const link  = linkDoAlerta(e.html, e.texto);
@@ -236,7 +249,13 @@ export async function processarEmailsSeats(emails, deps) {
       continue;
     }
     const chave = chaveAlerta(a);
-    if (estado.chaves[chave] || chavesLote.has(chave)) { duplicados++; continue; }
+    if (estado.chaves[chave] || chavesLote.has(chave)) {
+      const avisado = estado.chaves[chave];
+      duplicados++;
+      repetidos.push({ motivo: avisado ? 'alerta-24h' : 'lote', id, resumo: resumoAlerta(a),
+        avisadoEm: avisado ? new Date(avisado).toISOString() : null });
+      continue;
+    }
     chavesLote.add(chave);
     novasChaves.push(chave);
     blocos.push(blocoAlerta(a, { link, recebidoEm: e.data, cidades: deps.cidades }));
@@ -262,7 +281,7 @@ export async function processarEmailsSeats(emails, deps) {
   estado.contagem.semLeitura += semLeitura;
   gravarEstado();
 
-  return { processados, enviados: blocos.length, duplicados, mensagens, viaIA, semLeitura };
+  return { processados, enviados: blocos.length, duplicados, mensagens, viaIA, semLeitura, repetidos };
 }
 
 export function estadoSeatsAlertas() {
