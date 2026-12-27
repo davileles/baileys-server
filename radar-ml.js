@@ -3698,6 +3698,28 @@ function normalizarCupomBeneficioMl(c) {
   };
 }
 
+// ── CUPOM PRIVADO DA CONTA DO OPERADOR (27/12/2026) ────────────────────────
+// A pagina e lida com os cookies do Chrome do operador, entao cupom que so a
+// conta dele tem aparece em TODO anuncio como se fosse do anuncio. Caso: cupom
+// "Multiplas Categorias" R$ 10 OFF (minimo R$ 49, limite R$ 10, ate 07/01/2027)
+// entrou em ~47 ofertas dos grupos em 25–26/12 e em alertas de preco, ate em
+// produto de R$ 15 (o minimo nao veio legivel). Cupom com essa assinatura
+// (tipo:valor, valor fixo) e descartado na leitura, para ofertas e alertas.
+// ML_CUPONS_PRIVADOS = CSV de "tipo:valor" (tipo reais|pct); vazio desliga.
+const CUPONS_PRIVADOS_ML = String(process.env.ML_CUPONS_PRIVADOS ?? 'reais:10')
+  .split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+  .map(s => { const [tipo, valor] = s.split(':'); return { tipo, valor: Number(String(valor || '').replace(',', '.')) }; })
+  .filter(a => (a.tipo === 'reais' || a.tipo === 'pct') && a.valor > 0);
+
+export function cupomPrivadoDaContaMl(c) {
+  if (!c || !CUPONS_PRIVADOS_ML.length) return false;
+  const tipo = c.tipo === 'pct' ? 'pct' : 'reais';
+  const valor = Number(c.valor) || 0;
+  return CUPONS_PRIVADOS_ML.some(a => a.tipo === tipo && Math.abs(a.valor - valor) < 0.005);
+}
+
+let _diagCupomSemAplicacao = 0;
+
 /** Cupons que a pagina do produto anuncia. Lista vazia quando nao ha nenhum. */
 export function extrairCupomMl(html) {
   const achados = new Map();
@@ -3712,6 +3734,13 @@ export function extrairCupomMl(html) {
     for (const c of (Array.isArray(ben?.coupons) ? ben.coupons : [])) {
       const n = normalizarCupomBeneficioMl(c);
       if (!n) continue;
+      // Diagnostico (27/12/2026): cupom de valor fixo que o ML nao aplicou no
+      // preco (sem applied_amount nem partial_price) — guarda o JSON cru para
+      // acertar a leitura do minimo. Ate 40 linhas por boot.
+      if (n.tipo === 'reais' && !n.descontoMl && !n.precoFinal && _diagCupomSemAplicacao < 40) {
+        _diagCupomSemAplicacao++;
+        try { console.log('[CUPOM-PAGINA-DIAG] cupom fixo sem aplicacao no preco: ' + JSON.stringify(c).slice(0, 900)); } catch (e) { /* segue */ }
+      }
       const k = (n.idCampanhaLoja || '') + '|' + n.tipo + '|' + n.valor;
       if (!achados.has(k)) achados.set(k, n);
     }
@@ -3736,7 +3765,10 @@ export function extrairCupomMl(html) {
       if (!achados.has(k)) achados.set(k, n);
     }
   }
-  return [...achados.values()];
+  const lista = [...achados.values()];
+  const publicos = lista.filter(c => !cupomPrivadoDaContaMl(c));
+  if (publicos.length !== lista.length) console.log('[CUPOM-PAGINA] ML: ' + (lista.length - publicos.length) + ' cupom(ns) privado(s) da conta ignorado(s) na pagina.');
+  return publicos;
 }
 
 /**

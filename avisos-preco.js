@@ -50,7 +50,7 @@ async function garantirHistoricoKeepa(item) {
 }
 import { resolverLinhaVitrine, buscarProdutos as buscarProdutosAmazon, normalizar as normalizarAmazon, buscarAmazonPorTermo, listarCuponsBase, cupomVigente, lerParcelamentoAmazon } from './radar-amazon.js';
 import { ehLinkShopee, extrairIdsShopee, buscarProdutoShopee, normalizarShopee, credenciaisShopeeOk, buscarShopeePorTermo } from './radar-shopee.js';
-import { ehLinkMl, resolverLinhaVitrineMl, buscarDadosProdutoMl, tokenAffOk, cupomDaPaginaParaCatalogoMl, buscarMlPorTermo } from './radar-ml.js';
+import { ehLinkMl, resolverLinhaVitrineMl, buscarDadosProdutoMl, tokenAffOk, cupomDaPaginaParaCatalogoMl, buscarMlPorTermo, cupomPrivadoDaContaMl } from './radar-ml.js';
 
 const SESSAO_DIR = './sessao';
 const ARQ = 'avisos_preco.json';
@@ -2625,6 +2625,9 @@ const CUPOM_MAX_PCT = 0.6;
 function cupomMlUtil(p) {
   const c = p?.cupomMl;
   if (!c) return null;
+  // Cupom privado da conta do operador gravado antes de 27/12/2026 (sem codigo,
+  // valor fixo): nao vale para o cliente — fica fora ate a pagina ser relida.
+  if (c.semCodigo && !c.codigo && !c.pct && cupomPrivadoDaContaMl({ tipo: 'reais', valor: c.desconto })) return null;
   if (p.cupomMlRecusado && p.cupomMlRecusado.em === c.em) return null;
   return c;
 }
