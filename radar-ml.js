@@ -3659,7 +3659,12 @@ function minimoDoCupomPaginaMl(c) {
   }
   const m = JSON.stringify(c || {}).match(/m[ií]nim[ao][^R"]{0,20}R\$\s*([\d.]*\d(?:,\d+)?)/i);
   const n = m ? Number(m[1].replace(/\./g, '').replace(',', '.')) : NaN;
-  return Number.isFinite(n) && n > 0 ? n : null;
+  if (Number.isFinite(n) && n > 0) return n;
+  // 27/12/2026: o minimo tambem vem so no label ("Compre R$ 49 e ganhe R$ 10 OFF",
+  // "Em compras acima de R$ 49"), com restrictions vazio.
+  const m2 = String(c?.label || '').match(/(?:compre|comprando|compras?\s+(?:acima\s+de|a\s+partir\s+de|de))\s*R\$\s*([\d.]*\d(?:,\d+)?)/i);
+  const n2 = m2 ? Number(m2[1].replace(/\./g, '').replace(',', '.')) : NaN;
+  return Number.isFinite(n2) && n2 > 0 ? n2 : null;
 }
 
 const FONTES_CUPOM_ML = new Set(['meli_coupon', 'lightning_coupon']);
@@ -3682,6 +3687,12 @@ function normalizarCupomBeneficioMl(c) {
   // MIN_PURCHASE de quem chama continuar valendo.
   const restricoes = (Array.isArray(c.restrictions) ? c.restrictions : [])
     .map(r => typeof r === 'string' ? r : (r?.type || r?.id || '')).filter(Boolean);
+  // 27/12/2026: o ML diz quando o cupom NAO vale para este anuncio — status
+  // 'not_applicable' ou reason 'minimum_purchase_not_met'
+  // (cupom "Compre R$ 49 e ganhe R$ 10 OFF" num produto de R$ 37,75). Entra
+  // como NOT_MIN no tipoMl, que os filtros de quem chama ja barram.
+  const motivoMl = String(c.reason || '').toLowerCase();
+  const naoAplicavel = status === 'not_applicable' || /not_met|not_applicable|not_eligible|ineligible/.test(motivoMl);
   return {
     minimo: minimoDoCupomPaginaMl(c),
     idCampanhaLoja: c.id ? String(c.id) : null,
@@ -3692,7 +3703,7 @@ function normalizarCupomBeneficioMl(c) {
     precoFinal: Number(c.partial_price?.value) > 0 ? Number(c.partial_price.value) : null,
     // 'applied' = ja esta na conta (equivale ao 'redeemed' do formato antigo).
     status: status === 'applied' ? 'redeemed' : (status || null),
-    tipoMl: restricoes.length ? restricoes.join(',') : (c.type || null),
+    tipoMl: [naoAplicavel ? 'NOT_MIN' : '', ...(restricoes.length ? restricoes : [c.type || ''])].filter(Boolean).join(',') || null,
     label: c.label || null,
     relampago: fonte === 'lightning_coupon',
   };
@@ -3703,22 +3714,27 @@ function normalizarCupomBeneficioMl(c) {
 // conta dele tem aparece em TODO anuncio como se fosse do anuncio. Caso: cupom
 // "Multiplas Categorias" R$ 10 OFF (minimo R$ 49, limite R$ 10, ate 07/01/2027)
 // entrou em ~47 ofertas dos grupos em 25–26/12 e em alertas de preco, ate em
-// produto de R$ 15 (o minimo nao veio legivel). Cupom com essa assinatura
-// (tipo:valor, valor fixo) e descartado na leitura, para ofertas e alertas.
-// ML_CUPONS_PRIVADOS = CSV de "tipo:valor" (tipo reais|pct); vazio desliga.
-const CUPONS_PRIVADOS_ML = String(process.env.ML_CUPONS_PRIVADOS ?? 'reais:10')
+// produto de R$ 15 (o minimo nao veio legivel). Cupom da campanha listada em
+// ML_CAMPANHAS_PRIVADAS e descartado na leitura, para ofertas e alertas.
+// ML_CUPONS_PRIVADOS (CSV de "tipo:valor", tipo reais|pct; padrao vazio)
+// bloqueia tambem por valor, para quando o id nao for conhecido.
+const CUPONS_PRIVADOS_ML = String(process.env.ML_CUPONS_PRIVADOS ?? '')
   .split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
   .map(s => { const [tipo, valor] = s.split(':'); return { tipo, valor: Number(String(valor || '').replace(',', '.')) }; })
   .filter(a => (a.tipo === 'reais' || a.tipo === 'pct') && a.valor > 0);
+// Pelo id da campanha (o mesmo que a pagina publica). ML_CAMPANHAS_PRIVADAS =
+// CSV de ids; padrao: 14284851 (R$ 10 OFF, minimo R$ 49, ate 07/01/2027).
+const CAMPANHAS_PRIVADAS_ML = new Set(String(process.env.ML_CAMPANHAS_PRIVADAS ?? '14284851')
+  .split(',').map(s => s.trim()).filter(Boolean));
 
 export function cupomPrivadoDaContaMl(c) {
-  if (!c || !CUPONS_PRIVADOS_ML.length) return false;
+  if (!c) return false;
+  if (c.idCampanhaLoja && CAMPANHAS_PRIVADAS_ML.has(String(c.idCampanhaLoja))) return true;
+  if (!CUPONS_PRIVADOS_ML.length) return false;
   const tipo = c.tipo === 'pct' ? 'pct' : 'reais';
   const valor = Number(c.valor) || 0;
   return CUPONS_PRIVADOS_ML.some(a => a.tipo === tipo && Math.abs(a.valor - valor) < 0.005);
 }
-
-let _diagCupomSemAplicacao = 0;
 
 /** Cupons que a pagina do produto anuncia. Lista vazia quando nao ha nenhum. */
 export function extrairCupomMl(html) {
@@ -3734,13 +3750,6 @@ export function extrairCupomMl(html) {
     for (const c of (Array.isArray(ben?.coupons) ? ben.coupons : [])) {
       const n = normalizarCupomBeneficioMl(c);
       if (!n) continue;
-      // Diagnostico (27/12/2026): cupom de valor fixo que o ML nao aplicou no
-      // preco (sem applied_amount nem partial_price) — guarda o JSON cru para
-      // acertar a leitura do minimo. Ate 40 linhas por boot.
-      if (n.tipo === 'reais' && !n.descontoMl && !n.precoFinal && _diagCupomSemAplicacao < 40) {
-        _diagCupomSemAplicacao++;
-        try { console.log('[CUPOM-PAGINA-DIAG] cupom fixo sem aplicacao no preco: ' + JSON.stringify(c).slice(0, 900)); } catch (e) { /* segue */ }
-      }
       const k = (n.idCampanhaLoja || '') + '|' + n.tipo + '|' + n.valor;
       if (!achados.has(k)) achados.set(k, n);
     }
