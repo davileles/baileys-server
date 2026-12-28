@@ -14408,7 +14408,12 @@ let _rodizioVagas = { em: 0, portas: [] };
 let _rodizioErro = false;   // ultima sonda falhou: a lista e a antiga (ou nenhuma)
 async function sondarRodizioVagas() {
   try {
-    const r = await fetch(CDV_PROXY_URL + '/gg/vagas', { signal: AbortSignal.timeout(15000) });
+    // Com a chave o proxy devolve tambem os jids de cada porta (tetoDoGrupo).
+    const chaveOp = process.env.CAMPANHAS_KEY || '';
+    const r = await fetch(CDV_PROXY_URL + '/gg/vagas', {
+      headers: chaveOp ? { 'X-CDV-Op': chaveOp } : {},
+      signal: AbortSignal.timeout(15000),
+    });
     const d = await r.json();
     if (d && d.ok) { _rodizioVagas = { em: Date.now(), portas: d.portas || [] }; _rodizioErro = false; }
     else _rodizioErro = true;
@@ -28537,9 +28542,22 @@ function classificarMovimentos(eventos) {
 
 // GET /grupos/membros/hoje — o dia de hoje contra o mesmo horario de ontem.
 // Entradas e saidas ja descontam migracoes; desistencias sao contadas a parte
-// (entram nas entradas e nas saidas). Vagas por grupo: teto de MEMBROS_TETO
-// (padrao 1.010, abaixo do limite do WhatsApp) menos o censo mais recente.
+// (entram nas entradas e nas saidas). Vagas por grupo: o teto e o limite da
+// porta do distribuidor a que o grupo pertence (proxy /gg/vagas, campo jids,
+// sondado a cada 5 min em _rodizioVagas; grupo em mais de uma porta = o maior
+// limite) menos o censo mais recente. Sem leitura do distribuidor ou grupo fora
+// dele, vale MEMBROS_TETO (padrao 1.010). O WhatsApp aceita ate 1.500 por grupo
+// desde nov/2026.
 const MEMBROS_TETO = Math.max(100, parseInt(process.env.MEMBROS_TETO || '1010', 10) || 1010);
+function tetoDoGrupo(jid) {
+  let teto = 0;
+  for (const p of (_rodizioVagas.portas || [])) {
+    if (!p || p.ativo === false || !Array.isArray(p.jids) || !p.jids.includes(jid)) continue;
+    const lim = Number(p.limite) || 0;
+    if (lim > teto) teto = lim;
+  }
+  return teto >= 100 ? teto : MEMBROS_TETO;
+}
 app.get('/grupos/membros/hoje', (req, res) => {
   const agora = new Date();
   const hoje = _censoDia(agora.toISOString());
@@ -28572,9 +28590,10 @@ app.get('/grupos/membros/hoje', (req, res) => {
   const vagas = [...destinos].map(j => {
     const cg = censoPorJid.get(j);
     const membros = cg && typeof cg.membros === 'number' ? cg.membros : null;
-    return { jid: j, nome: NOMES_GRUPOS.get(j) || cg?.nome || null, membros,
-      vagas: membros == null ? null : Math.max(0, MEMBROS_TETO - membros),
-      cheio: membros != null && membros >= MEMBROS_TETO };
+    const teto = tetoDoGrupo(j);
+    return { jid: j, nome: NOMES_GRUPOS.get(j) || cg?.nome || null, membros, teto,
+      vagas: membros == null ? null : Math.max(0, teto - membros),
+      cheio: membros != null && membros >= teto };
   }).sort((a, b) => (b.vagas ?? -1) - (a.vagas ?? -1));
 
   res.json({
