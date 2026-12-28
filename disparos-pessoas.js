@@ -6,7 +6,7 @@
 // Cada envio vira uma linha {em, tipo, telefone, jid, nome, conta, ok, erro,
 // texto (até 1500 caracteres)}; desde 01/12/2026 a resposta da pessoa numa
 // conversa do CDV também entra, com dir:'recebida'. Tipos usados hoje: boas-vindas, inclusao-cdv,
-// balcao, alerta-preco. Grupo NUNCA entra aqui (só privado).
+// balcao, renovacao-cdv, alerta-preco. Grupo NUNCA entra aqui (só privado).
 //
 // Guardado em shards mensais sessao/disparos_pessoas_AAAA-MM.json (mês em SP),
 // cópia no repo privado de dados (dados/tsp/) pelo sync-github. O volume é a

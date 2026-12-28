@@ -240,7 +240,8 @@ import { casarDesejosComOferta, MODO_DESEJOS } from './matching-desejos.js';
 // link wa.me com mensagem pronta). Ver cabecalho de inclusao-cdv.js.
 import { iniciarInclusaoCdv, observarInclusaoCdv, estadoInclusaoCdv, configurarInclusaoCdv, retomarInclusaoCdv,
          pausarInclusaoCdv, removerDaFilaInclusaoCdv, reiniciarConversaInclusaoCdv, configInclusaoCdv,
-         agendarBoasVindasCdv, textoBoasVindasCdv, nomeProdutoBoasVindas, avisarBalcaoAprovadoCdv, avisarBalcaoRemovidoCdv } from './inclusao-cdv.js';
+         agendarBoasVindasCdv, textoBoasVindasCdv, nomeProdutoBoasVindas, avisarBalcaoAprovadoCdv, avisarBalcaoRemovidoCdv,
+         avisarRenovacaoCdv } from './inclusao-cdv.js';
 // IA que responde perguntas dos alunos do CDV (01/12/2026): por ora so no grupo
 // de teste, pelo tico-02. Ver cabecalho de ia-alunos.js.
 import { iniciarIaAlunos, observarIaAlunos, estadoIaAlunos, configurarIaAlunos } from './ia-alunos.js';
@@ -31562,6 +31563,7 @@ iniciarInclusaoCdv({
   },
   linkConvite: _inclLinkConvite,
   removidoPorAdmin: _inclRemovidoPorAdmin,
+  numeroDaCasa: _gmNumeroDaCasa,   // aviso de renovacao nunca vai para conta nossa nem admin
 });
 // IA de perguntas dos alunos (ia-alunos.js, 01/12/2026). Envio pela conta
 // configurada (tico-02): no grupo vai pelo whatsmeow quando a conta usa o motor.
@@ -31630,6 +31632,17 @@ app.post('/cdv/balcao/aviso-removido', (req, res) => {
   if (!_inclAutorizado(req, res)) return;
   const b = req.body || {};
   res.json(avisarBalcaoRemovidoCdv({ telefone: b.telefone, nome: b.nome, grupo: b.grupo, formulario: b.formulario }));
+});
+// Aviso de assinatura vencida no privado (28/12/2026): o proxy (renovacao-avisos.js)
+// decide quem recebe e manda o texto pronto. So responde ok:true se a mensagem saiu.
+app.post('/cdv/renovacao/aviso', async (req, res) => {
+  if (!_inclAutorizado(req, res)) return;
+  try {
+    const { telefone, nome, texto, tipo, ref } = req.body || {};
+    if (tipo !== 'renovacao-cdv') return res.status(400).json({ ok: false, erro: 'tipo invalido', codigo: 'tipo' });
+    const r = await avisarRenovacaoCdv({ telefone, nome, texto, ref });
+    res.status(r.ok ? 200 : r.codigo === 'sem-conta' ? 409 : 400).json(r);
+  } catch (e) { res.status(500).json({ ok: false, erro: e.message }); }
 });
 app.post('/cdv/inclusao/conversa/reiniciar', (req, res) => {
   if (!_inclAutorizado(req, res)) return;

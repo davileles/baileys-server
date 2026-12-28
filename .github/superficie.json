@@ -248,6 +248,7 @@
         "function registrarMensagemApagavel(",
         "async function copiarEmissaoEstados(",
         "app.post('/cdv/estados/simular'",
+        "app.post('/cdv/renovacao/aviso'",
         "app.post('/listas/disparo-unico/previa'",
         "function aplicarEdicaoDisparo(",
         "codigo: 'sem-mensagem'",
@@ -682,6 +683,12 @@
         "export function proximaOcorrencia(",
         "export function mensagemDaOcorrencia(",
         "export function idDaOcorrencia("
+      ]
+    },
+    "inclusao-cdv.js": {
+      "minLinhas": 900,
+      "obrigatorio": [
+        "export async function avisarRenovacaoCdv("
       ]
     },
     "nicho-cafe.js": {

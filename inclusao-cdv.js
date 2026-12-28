@@ -318,10 +318,16 @@ function marcarPosCdv(conv) {
   if (d8) e.posCdv['t:' + d8] = Date.now();
 }
 // tipo: o que vai no log de disparos (disparos-pessoas.js). Padrão = conversa de inclusão.
+// Nunca lança: devolve {ok:true} ou {ok:false, erro} (retorno desde 28/12/2026; só
+// avisarRenovacaoCdv usa, os outros chamadores o ignoram).
 function _responder(conv, texto, tipo) { return responder(conv, texto, tipo); }
 async function responder(conv, texto, tipo) {
-  try { await _d.enviar(conv.conta, conv.jid, texto, { tipo: tipo || 'inclusao-cdv', telefone: conv.telefone, nome: conv.nome || conv.pushName || '' }); conv.ultimaRespostaEm = Date.now(); marcarPosCdv(conv); gravar(); }
-  catch (e) { console.warn('[INCLUSAO] Resposta não saiu para ' + conv.telefone + ': ' + e.message); }
+  try { await _d.enviar(conv.conta, conv.jid, texto, { tipo: tipo || 'inclusao-cdv', telefone: conv.telefone, nome: conv.nome || conv.pushName || '' }); conv.ultimaRespostaEm = Date.now(); marcarPosCdv(conv); gravar(); return { ok: true }; }
+  catch (e) {
+    const quem = tipo === 'renovacao-cdv' ? '…' + String(conv.telefone || '').slice(-4) : conv.telefone;
+    console.warn('[INCLUSAO] Resposta não saiu para ' + quem + ': ' + e.message);
+    return { ok: false, erro: e.message };
+  }
 }
 async function avisarOperador(texto) {
   try { await _d.avisarOperador(texto); } catch (e) { console.warn('[INCLUSAO] Aviso ao operador falhou: ' + e.message); }
@@ -970,6 +976,56 @@ export function avisarBalcaoRemovidoCdv({ telefone, nome, grupo, formulario }) {
     gravar();
   })().catch(err => console.warn('[INCLUSAO] Aviso de retirada do Balcão: ' + err.message));
   return { ok: true, agendado: true };
+}
+
+// ── Aviso de renovação da assinatura (28/12/2026) ────────────────────────────
+// O proxy (painel-cdv/renovacao-avisos.js) decide quem recebe e manda o texto
+// pronto; aqui só sai pelo tico da pessoa. Espera o envio terminar: o proxy só
+// marca o aviso como enviado com ok:true.
+const RENOVACAO_REPETE_MS = 12 * MS_H;
+const _renovacaoAvisos = new Map();   // (ref|telefone) + início do texto → { em, envio: Promise }
+
+export async function avisarRenovacaoCdv({ telefone, nome, texto, ref }) {
+  const tel = _telNorm(telefone);
+  if (!tel) return { ok: false, erro: 'telefone inválido', codigo: 'telefone' };
+  const tam = typeof texto === 'string' ? texto.trim().length : 0;
+  if (tam < 20 || tam > 1500) return { ok: false, erro: 'texto inválido', codigo: 'texto' };
+  if (_d.numeroDaCasa && _d.numeroDaCasa(tel)) return { ok: false, erro: 'número da casa não recebe aviso', codigo: 'casa' };
+  if (!algumNumeroDisponivel()) return { ok: false, erro: 'nenhum tico da inclusão conectado', codigo: 'sem-conta' };
+  for (const [k, v] of _renovacaoAvisos) if (Date.now() - v.em >= RENOVACAO_REPETE_MS) _renovacaoAvisos.delete(k);
+  // A chave leva o começo do texto: no mesmo dia podem sair o último aviso e o de retirada.
+  const chave = 'renovacao|' + (ref || tel) + '|' + texto.trim().slice(0, 40);
+  const anterior = _renovacaoAvisos.get(chave);
+  if (anterior) {
+    const r = await anterior.envio;   // pedido repetido com o 1º ainda saindo: mesmo desfecho
+    return r.ok ? { ok: true, repetido: true } : r;
+  }
+  const envio = _enviarRenovacao({ tel, nome, texto, ref })
+    .catch(err => ({ ok: false, erro: err.message, codigo: 'envio' }));
+  _renovacaoAvisos.set(chave, { em: Date.now(), envio });
+  const r = await envio;
+  if (!r.ok) {   // não saiu: o proxy pode tentar de novo
+    _renovacaoAvisos.delete(chave);
+    console.warn('[INCLUSAO] Aviso de renovação não saiu para …' + tel.slice(-4) + ': ' + r.erro);
+  }
+  return r;
+}
+
+async function _enviarRenovacao({ tel, nome, texto, ref }) {
+  const e = E();
+  const jid = await _d.jidDoTelefone(tel);
+  const existente = e.conversas[jid];
+  const ativa = existente && existente.etapa !== 'fim' && existente.conta && contaAptaTico(existente.conta);
+  const conta = ativa ? existente.conta : contaParaSaida(jid, tel);
+  if (!conta) return { ok: false, erro: 'nenhum tico da inclusão conectado agora', codigo: 'sem-conta' };
+  // Objeto só deste envio (não entra em e.conversas, como no aviso de retirada do
+  // Balcão): uma conversa de inclusão em andamento fica intacta.
+  const conv = { jid, conta, telefone: tel, nome: nome || '', etapa: 'fim', tentativas: 0, criadoEm: Date.now(), atualizadoEm: Date.now(), origem: 'renovacao-aviso' };
+  const r = await _responder(conv, texto, 'renovacao-cdv');
+  if (!r.ok) return { ok: false, erro: r.erro || 'mensagem não saiu', codigo: 'envio' };
+  registrar(conv, 'renovacao_aviso', ref || null);
+  gravar();
+  return { ok: true, conta, telefone: tel };
 }
 
 // ── Fila lenta ───────────────────────────────────────────────────────────────
