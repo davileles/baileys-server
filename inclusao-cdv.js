@@ -48,6 +48,13 @@ function ttlConversa(c) { return c && c.etapa === 'aguardando_equipe' ? AGUARDAN
 const POS_CONVERSA_MS = 30 * 24 * MS_H;
 const POS_AGRADECE_MS = 7 * 24 * MS_H;
 const RE_INTENCAO_AVISOS = /(amazon|amzn|mercadoli|meli\.la|shopee|shope\.ee|magalu|magazineluiza)|\balertas?\b|\bavisos? de preco|^\s*(sair|parar|cancelar)\b|\bcomprei\b|\bpedido\s*n?\W*\d{4}/;
+// Resposta a aviso de renovação (28/12/2026): por quanto tempo vale a marca do aviso,
+// quanto esperar para juntar mensagens seguidas, teto por pessoa/dia e o que, mesmo
+// com a marca, é pedido claro de alerta de preço (segue para o Tico).
+const RENOV_RESPOSTA_MS = 10 * 24 * MS_H;
+const RENOV_JUNTA_MS = Number(process.env.RENOV_JUNTA_MS) || 25e3;
+const RENOV_MAX_DIA = 10;
+const RE_RENOV_ALERTA = /(amazon|amzn|mercadoli|meli\.la|shopee|shope\.ee|magalu|magazineluiza)|\balertas?\b|\bavisos? de preco|\bcomprei\b|\bpedido\s*n?\W*\d{4}/;
 const RE_AGRADECE = /^(muit[oa]\s+)?(obrigad|obg|brigad|valeu|vlw|grat[oa]|gratidao|show|top|perfeito|otimo|maravilh|beleza|blz|ok\b|okay|certo|combinado|amem|deus\s+(te\s+)?abenc|tmj|joia|legal|massa|entendi|ta\s+bom|tudo\s+certo|consegui|deu\s+certo|que\s+bom|oba)/;
 // Quem está no cadastro do CDV e fala de grupo/link/acesso: é inclusão (21/11/2026).
 const RE_QUER_GRUPOS = /\bgrupos?\b|\blinks?\b|convite|\bentrar\b|\bacesso\b|removid|adicion/;
@@ -103,6 +110,8 @@ function gravar() {
       e.historico = (e.historico || []).slice(-200);
       for (const [t, em] of Object.entries(e.bvEnviadas || {})) if (Date.now() - em > 7 * 24 * MS_H) delete e.bvEnviadas[t];
       for (const [t, em] of Object.entries(e.posCdv || {})) if (Date.now() - em > POS_CONVERSA_MS) delete e.posCdv[t];
+      for (const [t, m] of Object.entries(e.renovAviso || {})) if (Date.now() - ((m && m.em) || 0) > RENOV_RESPOSTA_MS) delete e.renovAviso[t];
+      for (const [t, em] of Object.entries(e.renovResp || {})) if (Date.now() - em > 7 * 24 * MS_H) delete e.renovResp[t];
       _d.escreverAtomico(_d.caminho, JSON.stringify(e), 'utf-8');
     } catch (err) { console.warn('[INCLUSAO] Não gravei o estado: ' + err.message); }
   }, 1500);
@@ -131,12 +140,22 @@ function textoDe(msg) {
 // Mensagem que a pessoa mandou numa conversa do CDV (01/12/2026, pedido do Davi:
 // a aba Mensagens do gestor mostra a conversa inteira, com as respostas dela).
 // Vai para o mesmo log de disparos, com dir:'recebida'. Alerta de preço não entra.
-function registrarRecebidaCdv(apelido, msg, jid, telefone, nome) {
-  const m = msg?.message || {};
-  let texto = textoDe(msg);
-  if (!texto) texto = m.audioMessage ? '[áudio]' : m.imageMessage ? '[imagem]' : m.videoMessage ? '[vídeo]'
-    : m.documentMessage ? '[documento]' : m.stickerMessage ? '[figurinha]' : '[mensagem sem texto]';
-  registrarDisparo({ tipo: 'inclusao-cdv', dir: 'recebida', telefone, jid, nome: nome || msg?.pushName || '', conta: apelido, texto, ok: true });
+function registrarRecebidaCdv(apelido, msg, jid, telefone, nome, tipo = 'inclusao-cdv') {
+  registrarDisparo({ tipo, dir: 'recebida', telefone, jid, nome: nome || msg?.pushName || '', conta: apelido, texto: textoOuMidia(msg), ok: true });
+}
+// '' quando não é mídia (reação, edição, mensagem de protocolo…).
+function rotuloMidia(msg) {
+  const m0 = msg?.message || {};
+  const m = m0.ephemeralMessage?.message || m0;
+  return m.audioMessage ? '[áudio]' : m.imageMessage ? '[imagem]' : m.videoMessage ? '[vídeo]'
+    : (m.documentMessage || m.documentWithCaptionMessage) ? '[documento]' : m.stickerMessage ? '[figurinha]' : '';
+}
+// Mídia com legenda leva os dois: "[imagem] comprovante do pagamento".
+function textoOuMidia(msg) {
+  const m0 = msg?.message || {};
+  const m = m0.ephemeralMessage?.message || m0;
+  const legenda = (m.imageMessage || m.videoMessage || m.documentMessage || m.documentWithCaptionMessage?.message?.documentMessage)?.caption;
+  return [rotuloMidia(msg), textoDe(msg) || String(legenda || '').trim()].filter(Boolean).join(' ') || '[mensagem sem texto]';
 }
 function hojeE() {
   const e = E(), d = diaSP();
@@ -235,9 +254,16 @@ function _observar(apelido, sock, msg) {
       }
       const pc = e.posCdv || {};
       const desde = Math.max(conv ? (conv.ultimaRespostaEm || conv.atualizadoEm || 0) : 0, pc['j:' + jid] || 0, d8 ? (pc['t:' + d8] || 0) : 0);
+      const jids = [k.remoteJid, k.remoteJidAlt, k.senderPn].map(v => String(v || '')).filter(Boolean);
+      // Resposta a um aviso de renovação: vai para o operador avaliar.
+      const marca = marcaRenovacao(jid, d8);
+      if (marca && marca.em >= desde - 60e3 && (texto || rotuloMidia(msg)) && !RE_RENOV_ALERTA.test(norm(texto))
+        && ultimaRelacaoAvisos(jids, telJid ? telJid.split('@')[0] : marca.tel) <= marca.em) {
+        respostaRenovacao(apelido, sock, msg, jid, texto, marca).catch(err => console.warn('[INCLUSAO] Resposta de renovação: ' + err.message));
+        return true;
+      }
       if (RE_INTENCAO_AVISOS.test(norm(texto))) return false;
       if (!desde || Date.now() - desde > POS_CONVERSA_MS) return rotearPorCadastro(apelido, sock, msg, jid, texto);
-      const jids = [k.remoteJid, k.remoteJidAlt, k.senderPn].map(v => String(v || '')).filter(Boolean);
       if (ultimaRelacaoAvisos(jids, telJid ? telJid.split('@')[0] : '') > desde) return false;
       // Só fica com o CDV o que é claramente dele: agradecimento/emoji (7 dias)
       // ou problema com grupo/link (30 dias). O resto passa pelo cadastro.
@@ -245,6 +271,10 @@ function _observar(apelido, sock, msg) {
       if (!tipo || (tipo === 'agradece' && Date.now() - desde > POS_AGRADECE_MS)) return rotearPorCadastro(apelido, sock, msg, jid, texto);
       posConversa(apelido, sock, msg, jid, texto, conv).catch(err => console.warn('[INCLUSAO] Pós-conversa: ' + err.message));
       return true;
+    }
+    if (gatilho) {   // está voltando pelos grupos: o aviso de renovação deixa de valer
+      const telG = [k.senderPn, k.remoteJidAlt, k.remoteJid].map(v => String(v || '')).find(v => v.endsWith('@s.whatsapp.net'));
+      esquecerRenovacao(jid, telG ? telG.split('@')[0].replace(/\D/g, '').slice(-8) : '');
     }
     tratar(apelido, sock, msg, jid, texto, gatilho).catch(err => console.warn('[INCLUSAO] Conversa: ' + err.message));
     return true;
@@ -1024,8 +1054,85 @@ async function _enviarRenovacao({ tel, nome, texto, ref }) {
   const r = await _responder(conv, texto, 'renovacao-cdv');
   if (!r.ok) return { ok: false, erro: r.erro || 'mensagem não saiu', codigo: 'envio' };
   registrar(conv, 'renovacao_aviso', ref || null);
+  const agora = Date.now();
+  marcarRenovacao([jid], { em: agora, avisoEm: agora, tel, nome: nome || '', conta, ref: ref || null });
   gravar();
   return { ok: true, conta, telefone: tel };
+}
+
+// ── Resposta ao aviso de renovação (28/12/2026, pedido do Davi) ──────────────
+// Dúvida, pergunta ou "já paguei" de quem recebeu o aviso vai para o grupo do
+// operador, que avalia e responde. Vale por 10 dias, só se o aviso (ou o nosso
+// "Recebi sua mensagem") foi a última coisa que mandamos à pessoa. Pedido claro de
+// alerta de preço e a frase de entrar nos grupos seguem os fluxos deles.
+// renovAviso: 'j:'+jid e 't:'+8 últimos dígitos → { em, avisoEm, tel, nome, conta, ref }.
+// `em` = última mensagem nossa sobre o assunto; `avisoEm` = hora do aviso, não muda.
+const _renovBuffer = new Map();   // telefone → { itens, timer, apelido, jid, nome, marca }
+const _renovDia = new Map();      // 'telefone|AAAA-MM-DD' → mensagens encaminhadas
+
+function marcarRenovacao(jids, marca) {
+  const e = E();
+  e.renovAviso = e.renovAviso || {};
+  const chaves = new Set(['t:' + marca.tel.slice(-8), ...jids.map(j => 'j:' + j)]);
+  for (const [k, m] of Object.entries(e.renovAviso)) if (m && m.tel === marca.tel) chaves.add(k);
+  for (const k of chaves) e.renovAviso[k] = marca;
+}
+function marcaRenovacao(jid, d8) {
+  const r = E().renovAviso || {};
+  const m = r['j:' + jid] || (d8 && r['t:' + d8]) || null;
+  return m && m.tel && Date.now() - m.em < RENOV_RESPOSTA_MS ? m : null;
+}
+function esquecerRenovacao(jid, d8) {
+  const r = E().renovAviso;
+  if (!r) return;
+  const tels = new Set([r['j:' + jid], d8 && r['t:' + d8]].filter(Boolean).map(m => m.tel));
+  for (const [k, m] of Object.entries(r)) if (m && tels.has(m.tel)) delete r[k];
+}
+async function respostaRenovacao(apelido, sock, msg, jid, texto, marca) {
+  const tel = marca.tel, nome = marca.nome || msg.pushName || '';
+  E().renovAviso['j:' + jid] = marca;   // a resposta pode vir por outro JID (LID)
+  gravar();
+  registrarRecebidaCdv(apelido, msg, jid, tel, nome, 'renovacao-cdv');
+  const dia = diaSP(), chaveDia = tel + '|' + dia;
+  for (const k of _renovDia.keys()) if (!k.endsWith('|' + dia)) _renovDia.delete(k);
+  const n = (_renovDia.get(chaveDia) || 0) + 1;
+  if (n > RENOV_MAX_DIA) { console.log('[INCLUSAO] Resposta de renovação de …' + tel.slice(-4) + ' passou do teto do dia: só no log de Mensagens.'); return; }
+  _renovDia.set(chaveDia, n);
+  const b = _renovBuffer.get(tel) || { itens: [] };
+  b.itens.push({ texto: textoOuMidia(msg).slice(0, 1200), agradece: tipoPosConversa(texto) === 'agradece' });
+  Object.assign(b, { apelido, jid, nome, marca });
+  _renovBuffer.set(tel, b);
+  clearTimeout(b.timer);
+  b.timer = setTimeout(() => {
+    _renovBuffer.delete(tel);
+    encaminharRenovacao(tel, b).catch(err => console.warn('[INCLUSAO] Resposta de renovação: ' + err.message));
+  }, RENOV_JUNTA_MS);
+  b.timer.unref?.();
+}
+async function encaminharRenovacao(tel, { itens, apelido, jid, nome, marca }) {
+  const e = E(), avisoEm = marca.avisoEm || marca.em;
+  const hora = new Date(avisoEm - 3 * MS_H).toISOString().slice(11, 16).replace(':', 'h');
+  let corpo = itens.map(i => i.texto).join('\n\n');
+  if (corpo.length > 3000) corpo = corpo.slice(0, 3000) + '…';
+  registrar({ telefone: tel, conta: apelido }, 'renovacao_resposta', marca.ref);
+  gravar();
+  await avisarOperador('💬 *Resposta a aviso de renovação*\n\nDe: +' + tel + (nome ? ' (' + nome + ')' : '')
+    + '\nChegou no ' + apelido + ' · aviso enviado em ' + ddmmSP(avisoEm) + ' às ' + hora
+    + '\n\nMensagem:\n' + corpo
+    + '\n\nConversa inteira: Gestor CDV › Mensagens. Para falar com a pessoa: https://wa.me/' + tel);
+  // Confirmação à pessoa: 1×/24 h, e não quando ela só agradeceu.
+  if (itens.every(i => i.agradece)) return;
+  const t8 = tel.slice(-8);
+  e.renovResp = e.renovResp || {};
+  if (Date.now() - (e.renovResp[t8] || 0) < 24 * MS_H) return;
+  const pn = primeiroNome(nome);
+  const r = await responder({ jid, conta: apelido, telefone: tel, nome },
+    'Recebi sua mensagem' + (pn ? ', ' + pn : '') + '. Já passei para a equipe do Clube do Viajante, que te responde em seguida.', 'renovacao-cdv');
+  if (!r.ok) return;
+  e.renovResp[t8] = Date.now();
+  // Só renova a marca que ainda vale: a pessoa pode ter pedido os grupos neste meio-tempo.
+  if ((e.renovAviso || {})['t:' + t8]) marcarRenovacao([jid], { ...marca, em: Date.now(), avisoEm });
+  gravar();
 }
 
 // ── Fila lenta ───────────────────────────────────────────────────────────────

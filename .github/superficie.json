@@ -688,7 +688,8 @@
     "inclusao-cdv.js": {
       "minLinhas": 900,
       "obrigatorio": [
-        "export async function avisarRenovacaoCdv("
+        "export async function avisarRenovacaoCdv(",
+        "function respostaRenovacao("
       ]
     },
     "nicho-cafe.js": {

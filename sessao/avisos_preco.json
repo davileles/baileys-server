@@ -1,0 +1,97 @@
+{
+ "config": {
+  "ativo": true,
+  "conta": "",
+  "numeroPublico": "",
+  "limitePorCliente": 5,
+  "janelaIni": 9,
+  "janelaFim": 21,
+  "avisosPorDia": 1,
+  "ativacaoDias": 7,
+  "validadeDias": 90,
+  "quedaSemAlvoPct": 10,
+  "avisarQuedaParcial": true,
+  "quedaParcialPct": 10,
+  "novaQuedaPct": 3,
+  "intervaloHoras": {
+   "Amazon": 3,
+   "Shopee": 3,
+   "Mercado Livre": 4
+  },
+  "leituraIni": 7,
+  "leituraFim": 23,
+  "espacoEntreEnviosS": [
+   25,
+   50
+  ],
+  "cardGrupos": true,
+  "imagemAviso": "cartao",
+  "perguntaCompra": true,
+  "perguntaCompraHoras": 8,
+  "contas": [
+   "tico-02",
+   "tico-03",
+   "tico-04",
+   "tico-05"
+  ],
+  "tetoNovasHora": 25,
+  "reatribuirAposH": 24
+ },
+ "seq": 0,
+ "pedidos": [],
+ "produtos": {},
+ "contatos": [],
+ "envios": [],
+ "cuponsMlVistos": [],
+ "mensagens": [],
+ "atendimentos": {},
+ "buscaMl": {},
+ "boasVindas": {},
+ "boasVindasGrupos": {},
+ "gruposPosAlerta": {},
+ "donos": {
+  "j:99@lid": {
+   "conta": "tico-02",
+   "em": "2026-12-28T13:05:42.952Z"
+  },
+  "t:00000001": {
+   "conta": "tico-02",
+   "em": "2026-12-28T13:05:42.952Z"
+  },
+  "j:5511900000002@s.whatsapp.net": {
+   "conta": "tico-02",
+   "em": "2026-12-28T13:05:45.056Z"
+  },
+  "t:00000002": {
+   "conta": "tico-02",
+   "em": "2026-12-28T13:05:45.056Z"
+  },
+  "j:5511900000003@s.whatsapp.net": {
+   "conta": "tico-02",
+   "em": "2026-12-28T13:05:45.257Z"
+  },
+  "t:00000003": {
+   "conta": "tico-02",
+   "em": "2026-12-28T13:05:45.257Z"
+  },
+  "j:5511900000005@s.whatsapp.net": {
+   "conta": "tico-02",
+   "em": "2026-12-28T13:05:45.691Z"
+  },
+  "t:00000005": {
+   "conta": "tico-02",
+   "em": "2026-12-28T13:05:45.691Z"
+  }
+ },
+ "foraDesde": {
+  "tico-02": "2026-12-28T13:05:42.949Z",
+  "tico-03": "2026-12-28T13:05:42.950Z",
+  "tico-04": "2026-12-28T13:05:42.950Z",
+  "tico-05": "2026-12-28T13:05:42.950Z"
+ },
+ "rodizio": {
+  "dia": "",
+  "porConta": {}
+ },
+ "criacao": {}
+}
