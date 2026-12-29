@@ -25,7 +25,7 @@ export function configEntradaMassa(env = process.env) {
   };
 }
 
-// Guarda alem da janela para a avaliacao (90 s depois) ainda ver a rajada toda.
+// Guarda alem da janela para a avaliacao (20 s depois) ainda ver a rajada toda.
 const FOLGA_MS = 10 * 60000;
 const MAX_POR_GRUPO = 2000;
 
@@ -79,20 +79,21 @@ export function criarDetector({ n = 10, janelaMs = 5 * 60000 } = {}) {
   };
 }
 
-// cliques: null = nao deu para ler.
+// cliques: null = nao deu para ler. trocar = redefinir o link de convite: so com
+// os cliques lidos e sem reconexao recente.
 export function julgar({ total, cliques = null, gruposJuntos = 0, reconexaoRecente = false }) {
   const juntos = gruposJuntos >= 3;
   if (juntos && reconexaoRecente)
-    return { alarme: false, pausar: false, motivo: 'o servidor recebeu de uma vez o que acumulou enquanto estava fora' };
+    return { alarme: false, pausar: false, trocar: false, motivo: 'o servidor recebeu de uma vez o que acumulou enquanto estava fora' };
   if (cliques !== null && cliques >= total / 2)
-    return { alarme: false, pausar: false, motivo: 'as pessoas vieram do nosso link' };
+    return { alarme: false, pausar: false, trocar: false, motivo: 'as pessoas vieram do nosso link' };
   if (juntos)
-    return { alarme: true, pausar: false, motivo: gruposJuntos + ' grupos receberam muita gente ao mesmo tempo' };
+    return { alarme: true, pausar: false, trocar: cliques !== null, motivo: gruposJuntos + ' grupos receberam muita gente ao mesmo tempo' };
   if (reconexaoRecente)
-    return { alarme: true, pausar: false, motivo: 'o servidor reconectou há pouco e pode ter recebido entradas acumuladas' };
+    return { alarme: true, pausar: false, trocar: false, motivo: 'o servidor reconectou há pouco e pode ter recebido entradas acumuladas' };
   if (cliques === null)
-    return { alarme: true, pausar: false, motivo: 'sem os cliques não dá para saber se vieram do nosso link' };
-  return { alarme: true, pausar: true, motivo: 'poucos cliques no nosso link para tanta gente' };
+    return { alarme: true, pausar: false, trocar: false, motivo: 'sem os cliques não dá para saber se vieram do nosso link' };
+  return { alarme: true, pausar: true, trocar: true, motivo: 'poucos cliques no nosso link para tanta gente' };
 }
 
 const DDI_2 = new Set(('20 27 30 31 32 33 34 36 39 40 41 43 44 45 46 47 48 49 51 52 53 54 55 56 57 58 '
@@ -132,8 +133,20 @@ function linhaDaPausa(pausa) {
   return 'Não tirei do rodízio' + (p.motivo ? ': ' + p.motivo : '') + '.';
 }
 
+// troca.tipo: 'trocado' | 'incerto' | 'recente' (min) | 'andamento' | 'falhou' (motivo) | 'desligada' | 'nao' (motivo)
+function linhaDaTroca(troca) {
+  const t = troca || {};
+  if (t.tipo === 'trocado') return 'Redefini o link de convite: o antigo parou de funcionar.';
+  if (t.tipo === 'incerto') return 'Mandei redefinir o link de convite, mas o WhatsApp não confirmou. Confira no grupo.';
+  if (t.tipo === 'recente') return 'Não redefini o link de convite de novo: ele já foi trocado há ' + (t.min || 0) + ' min.';
+  if (t.tipo === 'andamento') return 'A troca do link de convite ainda está em andamento. Se ela falhar, eu aviso.';
+  if (t.tipo === 'falhou') return 'Tentei redefinir o link e não consegui: ' + (t.motivo || 'erro no WhatsApp') + '. Faça pelo WhatsApp agora.';
+  if (t.tipo === 'desligada') return 'Não redefini o link de convite: a troca automática está desligada.';
+  return 'Não redefini o link de convite' + (t.motivo ? ': ' + t.motivo : '') + '.';
+}
+
 // Nunca leva telefone: so contagem por DDD/DDI.
-export function textoAlarme({ grupo, total, inicioMs, fimMs, cliques = null, telefones = [], pausa = null }) {
+export function textoAlarme({ grupo, total, inicioMs, fimMs, cliques = null, telefones = [], pausa = null, troca = null }) {
   const min = Math.max(1, Math.ceil(((fimMs || 0) - (inicioMs || 0)) / 60000));
   const origens = (telefones || []).map(origemDoTelefone);
   const ddds = contar(origens.filter(o => o.ddd).map(o => o.ddd)).slice(0, 3);
@@ -148,7 +161,9 @@ export function textoAlarme({ grupo, total, inicioMs, fimMs, cliques = null, tel
   ];
   if (ddds.length) linhas.push('DDDs mais comuns: ' + ddds.map(([d, q]) => d + ' (' + q + ')').join(', ') + '.');
   if (ddis.length) linhas.push('De fora do Brasil: ' + ddis.map(([d, q]) => '+' + d + ' (' + q + ')').join(', ') + '.');
-  linhas.push('', linhaDaPausa(pausa), '',
-    'Se não reconhecer o movimento, ligue *Aprovar novos participantes* no grupo e redefina o link de convite.');
+  // Na falha, o pedido de redefinir ja esta na linha da troca.
+  const pedirLink = !['trocado', 'incerto', 'recente', 'andamento', 'falhou'].includes(troca?.tipo);
+  linhas.push('', linhaDaTroca(troca), linhaDaPausa(pausa), '',
+    'Se não reconhecer o movimento, ligue *Aprovar novos participantes* no grupo' + (pedirLink ? ' e redefina o link de convite.' : '.'));
   return linhas.join('\n');
 }

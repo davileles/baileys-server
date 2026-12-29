@@ -62,6 +62,11 @@ import { lerJsonDoRepo as lerJsonDoRepoDados } from './sync-github.js';
 // Alarme de entrada em massa nos grupos do Tica Promos (logica pura).
 import { configEntradaMassa, criarDetector as criarDetectorEntradaMassa,
          julgar as julgarEntradaMassa, textoAlarme as textoEntradaMassa } from './entrada-massa.js';
+// Troca do link de convite dos grupos do Tica Promos (logica pura).
+import { configRodizio, normalizarEstado as normalizarRodizio, maisRecente as maisRecenteRodizio, semear as semearRodizio,
+         ordenar as ordenarRodizio, garantirPlano, itemDevido, rodarItem as rodarItemRodizio, registrarTroca, trocadoHaPouco,
+         urgentesDeHoje, contarUrgente, diasParado, agoraSP, classificarErro as classificarErroConvite,
+         URGENTES_POR_DIA, URGENTES_POR_CONTA } from './rodizio-convites.js';
 
 // ── RADAR DE MARKETPLACE (Amazon hoje; ML e Shopee entram pelo mesmo pipeline) ─
 import {
@@ -656,6 +661,7 @@ const baileysLogger = pino({ level: 'silent' });
       carregarRadarConfig(); carregarCuponsBase(); carregarTemplates(); carregarVitrine();
       carregarCategorias(); carregarMonitorPrecos(); carregarAvisosPreco();
       carregarCensoHist(); carregarMembrosLog();
+      _cr.s = null;                    // rodizio de convites: rele com o que veio do repositorio
       recarregarRadarTenants();
       semearMonitorDasFontes();
       console.log('[SYNC] Modulos recarregados a partir do repositorio.');
@@ -1233,6 +1239,7 @@ app.get('/grupos-gestao/ui.js', (req, res, next) => { req._uiGruposPublica = tru
 app.use('/grupos-gestao', guardaGestaoGrupos());
 app.use('/shield', guardaGestaoGrupos());
 app.use('/grupos/membros/eventos', guardaGestaoGrupos());
+app.use('/grupos/convites-rodizio', guardaGestaoGrupos());
 app.post('/contas/:id/grupos-acao', guardaGestaoGrupos({ soPadrao: false }));   // multi-operador: a rota trata o tenant
 
 // Acao na fila de aprovacao (gestor, painel ou o proprio bot) fecha os cards
@@ -9778,6 +9785,8 @@ const PRESERVAR_NO_RESET = new Set([
   'grupos_censo_hist.json', // serie diaria de membros por grupo (grafico de evolucao)
   'trafego_conjuntos.json', // retrato periodico por conjunto de anuncio (rotina de anuncios)
   'trafego_nichos.json',    // retrato periodico por nicho: crescimento, retencao e verba (rotina de anuncios)
+  'convites_rodizio.json',  // rodizio diario dos links de convite
+  'convites_rodizio_local.json', // idem, copia que o download do boot nao reescreve
   'grupos_membros_log.json',// ledger de entradas/saidas (retencao e LTV) — o reset de 16/09 zerou
 ]);
 
@@ -28339,14 +28348,14 @@ function registrarMovimentoMembros(grupo, participantes, acao, autor, fonte = 'p
 
 // ── ALARME DE ENTRADA EM MASSA (29/12/2026, entrada-massa.js) ────────────────
 // Alguem poe muitos numeros de uma vez no grupo, todos denunciam e o WhatsApp
-// suspende o grupo. Aqui so avisa o operador e, quando o nosso link nao explica
-// o movimento, pede ao proxy para tirar o grupo do rodizio por um tempo.
-// NUNCA remove ninguem e nao consulta nada no WhatsApp.
+// suspende o grupo. Aqui avisa o operador e, quando o nosso link nao explica o
+// movimento, redefine o convite do grupo (redefinirConviteGrupo) e pede ao proxy
+// para tira-lo do rodizio por um tempo. NUNCA remove ninguem.
 const _emCfg = configEntradaMassa();
 const _emDetector = criarDetectorEntradaMassa({ n: _emCfg.n, janelaMs: _emCfg.janelaMs });
 const _emPendentes = new Set();          // jid com avaliacao agendada ou em curso
 const _emUltimoAlarme = new Map();       // jid -> ms
-const EM_ESPERA_MS = 90 * 1000;          // deixa a rajada terminar de chegar
+const EM_ESPERA_MS = 20 * 1000;          // curto: a troca do link tem de ser rapida
 const EM_REPETE_MS = 60 * 60 * 1000;
 const EM_RECONEXAO_MS = 15 * 60 * 1000;
 const EM_CLIQUES_ANTES_MS = 15 * 60 * 1000;
@@ -28419,17 +28428,298 @@ async function avaliarEntradaMassa(grupo, inicioMs) {
   console.log('[ENTRADA-MASSA] ' + nome + ' — ' + r.total + ' entrada(s) em '
     + Math.round((r.fimMs - r.inicioMs) / 1000) + ' s, cliques: ' + (cliques ?? '?')
     + ', grupos juntos: ' + gruposJuntos + ', reconexao recente: ' + (reconexaoRecente ? 'sim' : 'nao')
-    + ' -> ' + (v.alarme ? 'ALARME' + (v.pausar ? ' + pausa' : '') : 'sem alarme') + ' (' + v.motivo + ')');
+    + ' -> ' + (v.alarme ? 'ALARME' + (v.trocar ? ' + troca do link' : '') + (v.pausar ? ' + pausa' : '') : 'sem alarme') + ' (' + v.motivo + ')');
   if (!v.alarme) return;
   _emUltimoAlarme.set(grupo, agora);
+  // A troca vem antes da pausa e do aviso; falha nela nao impede nenhum dos dois.
+  const troca = !v.trocar ? { tipo: 'nao', motivo: cliques === null ? 'sem os cliques não dá para saber se vieram do nosso link' : v.motivo }
+    : _crCfg.urgente ? await _emTrocarConvite(grupo, nome) : { tipo: 'desligada' };
   const pausa = !v.pausar ? { tipo: 'nao', motivo: v.motivo }
     : _emCfg.pausaMin > 0 ? await _emPausar(grupo) : { tipo: 'desligada' };
   await registrarAlerta({
     nivel: 'atencao', origem: 'entrada-massa', chave: 'entrada-massa:' + grupo, janelaMs: EM_REPETE_MS,
     titulo: 'Entrada em massa — ' + nome + ' (' + r.total + ' pessoas)',
-    corpo: textoEntradaMassa({ grupo: nome, ...r, cliques, pausa }),
+    corpo: textoEntradaMassa({ grupo: nome, ...r, cliques, pausa, troca }),
   });
 }
+
+// Troca urgente com prazo para o alerta. Devolve o desfecho para o texto.
+async function _emTrocarConvite(grupo, nome) {
+  let passou = false;
+  const troca = redefinirConviteGrupo(grupo, { motivo: 'entrada em massa', urgente: true });
+  troca.then(r => (!passou || r.ok) ? null : registrarAlerta({
+    nivel: 'atencao', origem: 'entrada-massa', chave: 'entrada-massa-link:' + grupo,
+    titulo: 'Link de convite não redefinido — ' + nome,
+    corpo: '⚠️ *Link de convite — ' + nome + '*\n\nA troca que estava em andamento não deu certo: ' + r.motivo + '. Redefina pelo WhatsApp agora.',
+  })).catch(e => console.warn('[CONVITE-TROCA] aviso tardio falhou: ' + e.message));
+  try {
+    const r = await _crPrazo(troca, CR_AVISO_MAX_MS);
+    if (r.ok) return { tipo: r.incerto ? 'incerto' : 'trocado' };
+    return r.recente ? { tipo: 'recente', min: r.min } : { tipo: 'falhou', motivo: r.motivo };
+  } catch (e) { passou = true; return { tipo: 'andamento' }; }
+}
+
+// ── TROCA DO LINK DE CONVITE (29/12/2026, rodizio-convites.js) ───────────────
+// Unica porta para redefinir convite de grupo do Tica Promos: o rodizio diario
+// (um grupo por dia, de madrugada) e a troca urgente da entrada em massa. So os
+// ticos executam, nunca a principal. O convite nunca vai para log nem estado.
+const _crCfg = configRodizio();
+const CR_ARQ = 'convites_rodizio.json';
+const CR_PATH = SESSAO_DIR + '/' + CR_ARQ;
+// Copia que o download do GitHub no boot nao reescreve: sem ela, um redeploy
+// antes do envio (ate 3 min) traria o estado velho e outra troca no mesmo dia.
+const CR_PATH_LOCAL = SESSAO_DIR + '/convites_rodizio_local.json';
+const CR_REVOGAR_MS = 25 * 1000;
+const CR_LER_MS = 10 * 1000;
+const CR_VIGIA_MS = 2 * 60 * 1000;
+const CR_SEMEAR_MS = 30 * 60 * 1000;
+const CR_AVISO_MAX_MS = 60 * 1000;       // o alerta de entrada em massa espera isto pela troca
+
+function _cr() {
+  if (!_cr.s) {
+    const ler = (p) => { try { return existsSync(p) ? JSON.parse(readFileSync(p, 'utf-8')) : null; } catch (e) { return null; } };
+    _cr.s = normalizarRodizio(maisRecenteRodizio(ler(CR_PATH_LOCAL), ler(CR_PATH)), Date.now());
+  }
+  return _cr.s;
+}
+function _crSalvar() {
+  const s = _cr();
+  s.atualizadoEm = new Date().toISOString();
+  try {
+    const txt = JSON.stringify(s, null, 2);
+    escreverAtomico(CR_PATH_LOCAL, txt, 'utf-8');
+    escreverAtomico(CR_PATH, txt, 'utf-8');
+    agendarPush(CR_ARQ);
+    return true;
+  } catch (e) { console.warn('[CONVITE-TROCA] nao gravei o estado: ' + e.message); return false; }
+}
+function _crTicos() { return _gmContas().filter(c => /^tico-\d+$/.test(c.id)); }
+function _crEspera(ms) { return new Promise(r => setTimeout(r, ms)); }
+function _crPrazo(p, ms) {
+  let t;
+  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error('Timed Out')), ms); })])
+    .finally(() => clearTimeout(t));
+}
+// Retrato so dos ticos (sockets diferentes, em paralelo); conta que falha fica de fora.
+async function _crRetratos() {
+  const r = await Promise.all(_crTicos().map(async c => {
+    try { return { ...c, mapa: await _crPrazo(_gmRetrato(c.sock, false), CR_REVOGAR_MS) }; }
+    catch (e) { console.warn('[CONVITE-TROCA] ' + c.id + ' ficou fora do retrato: ' + e.message); return null; }
+  }));
+  return r.filter(Boolean);
+}
+
+// Uma troca por vez. Devolve { ok, conta, incerto } ou { ok:false, motivo, falhou, parar, recente, min }.
+function redefinirConviteGrupo(jid, { motivo = '', urgente = false } = {}) {
+  const vez = (_cr.fila || Promise.resolve()).then(() => _crTrocar(jid, { motivo, urgente }))
+    .catch(e => {
+      console.warn('[CONVITE-TROCA] erro inesperado: ' + e.message);
+      return { ok: false, falhou: true, parar: true, motivo: 'erro interno' };
+    });
+  _cr.fila = vez;
+  return vez;
+}
+
+async function _crTrocar(jid, { motivo, urgente }) {
+  const s = _cr();
+  const nome = NOMES_GRUPOS.get(jid) || jid;
+  const fim = (r) => {
+    console.log('[CONVITE-TROCA] ' + nome + ' — ' + (r.ok ? 'ok' + (r.incerto ? ' (sem confirmacao)' : '') + ' por ' + r.conta : 'nao trocou: ' + r.motivo)
+      + ' (' + motivo + ')');
+    return r;
+  };
+  if (!ehGrupoTsp(jid) || jid === grupoOperadorTsp()) return fim({ ok: false, motivo: 'o grupo não é de divulgação do Tica Promos' });
+  if (_sg().grupos[jid]?.suspenso) return fim({ ok: false, motivo: 'o grupo está suspenso pelo WhatsApp' });
+  const min = trocadoHaPouco(s, jid, Date.now());
+  if (min !== null) return fim({ ok: false, recente: true, min, motivo: 'o link já foi trocado há ' + min + ' min' });
+  if (urgente) {
+    if (urgentesDeHoje(s, Date.now()).total >= URGENTES_POR_DIA) return fim({ ok: false, motivo: 'limite de trocas de hoje atingido' });
+    const falta = (_cr.ultimaUrgenteEm || 0) + 20000 + Math.random() * 20000 - Date.now();
+    if (falta > 0) await _crEspera(falta);
+  }
+
+  let livres = (await _crRetratos()).filter(r => _gmEuNoGrupo(r.sock, r.mapa[jid])?.admin);
+  if (!livres.length) return fim({ ok: false, falhou: true, motivo: 'nenhum tico conectado é admin do grupo' });
+  let recusa = null;
+  while (livres.length) {
+    const exec = _crEscolher(livres, urgente);
+    if (!exec) break;
+    livres = livres.filter(r => r.id !== exec.id);
+
+    // Convite de antes: num timeout, e o que diz se a troca aconteceu.
+    let antes = null;
+    try { antes = await _crPrazo(exec.sock.groupInviteCode(jid), CR_LER_MS); } catch (e) {}
+    // Conta antes de agir: uma queda no meio nao pode zerar o teto do dia.
+    _faContar(exec.id); _faSalvar();
+    if (urgente) { contarUrgente(s, exec.id, Date.now()); _cr.ultimaUrgenteEm = Date.now(); _crSalvar(); }
+    _gmMarcarAcao(exec.id, 'troca do convite', 'link', nome, 'enviando');
+
+    let codigo = null, tipo = 'incerto', erro = null;
+    try { codigo = (await _crPrazo(exec.sock.groupRevokeInvite(jid), CR_REVOGAR_MS)) || null; }
+    catch (e) { erro = e; tipo = classificarErroConvite(e); }
+    _crVigiarConta(exec, nome);
+
+    if (!codigo && tipo !== 'incerto') {
+      if (sgErroDeSuspensao(erro?.message)) sgMarcarSuspensao(jid, true, { fonte: 'erro', detalhe: erro.message, conta: exec.id });
+      recusa = tipo === 'limite' ? 'o WhatsApp limitou as ações da conta'
+        : tipo === 'permissao' ? 'o WhatsApp recusou a permissão' : 'o WhatsApp recusou a troca';
+      if (tipo === 'permissao') continue;
+      return fim({ ok: false, falhou: tipo === 'recusado', parar: tipo === 'limite', motivo: recusa });
+    }
+    let incerto = false;
+    if (!codigo) {
+      try { codigo = (await _crPrazo(exec.sock.groupInviteCode(jid), CR_LER_MS)) || null; } catch (e) {}
+      if (codigo && codigo === antes)
+        return fim({ ok: false, falhou: true, parar: true, motivo: 'o WhatsApp não respondeu e o link continua o mesmo' });
+      incerto = !codigo || !antes;
+    }
+    _gmMarcarAcao(exec.id, 'troca do convite', 'link', nome, 'ok');
+    registrarTroca(s, { jid, nome, conta: exec.id, motivo, urgente }, Date.now());
+    _crSalvar();
+    for (const k of [..._ggConviteCache.keys()]) if (k.endsWith('|' + jid)) _ggConviteCache.delete(k);
+    _crAvisarProxy(jid, nome, codigo, motivo).catch(e => console.warn('[CONVITE-TROCA] aviso ao proxy falhou: ' + e.message));
+    return fim({ ok: true, incerto, conta: exec.id });
+  }
+  return fim({ ok: false, falhou: !!recusa, motivo: recusa || 'os ticos admins do grupo já chegaram ao limite de hoje ou estão em descanso' });
+}
+
+// O tico que agiu menos hoje. A urgente ignora o descanso e tem teto proprio.
+function _crEscolher(ticos, urgente) {
+  if (!urgente) return _faEscolherExecutor(ticos);
+  const cont = _faContar(null), ult = _fa().ultimaAcaoPorConta;
+  const u = urgentesDeHoje(_cr(), Date.now());
+  if (u.total >= URGENTES_POR_DIA) return null;
+  return ticos.filter(r => (u.porConta[r.id] || 0) < URGENTES_POR_CONTA)
+    .sort((a, b) => ((cont[a.id] || 0) - (cont[b.id] || 0)) || ((ult[a.id] || 0) - (ult[b.id] || 0)))[0] || null;
+}
+
+// O proxy guarda o convite do rodizio: sem o aviso, o nosso link so pega o novo
+// na revisao de hora em hora. 404 em JSON = grupo fora do distribuidor.
+async function _crAvisarProxy(jid, nome, codigo, motivo) {
+  let erro = 'nao consegui ler o convite novo';
+  if (codigo) for (const espera of [0, 2000, 10000, 30000]) {
+    if (espera) await _crEspera(espera);
+    try {
+      const r = await fetch(CDV_PROXY_URL + '/gg/convite-novo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CDV-Op': process.env.CAMPANHAS_KEY || '' },
+        body: JSON.stringify({ jid, url: 'https://chat.whatsapp.com/' + codigo, motivo }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const d = await r.json();
+      if (r.status === 404) return console.log('[CONVITE-TROCA] ' + nome + ' — grupo fora do distribuidor.');
+      if (!r.ok || !d.ok) throw new Error('proxy respondeu ' + r.status);
+      return console.log('[CONVITE-TROCA] ' + nome + ' — convite novo no distribuidor (' + (d.links || []).length + ' link(s)).');
+    } catch (e) { erro = e.name === 'SyntaxError' ? 'resposta do proxy sem JSON' : e.message; }
+  }
+  console.warn('[CONVITE-TROCA] ' + nome + ' — distribuidor sem o convite novo: ' + erro);
+  await registrarAlerta({
+    nivel: 'atencao', origem: 'convite-troca', chave: 'convite-proxy:' + jid,
+    titulo: 'Link de convite trocado, distribuidor não avisado — ' + nome,
+    corpo: '⚠️ *Link de convite trocado — ' + nome + '*\n\nO link do grupo foi redefinido, mas não consegui avisar o distribuidor. '
+      + 'O nosso link pode levar até 1 hora para usar o convite novo; até lá, quem cair nesse grupo encontra o link antigo, que não funciona.',
+  });
+}
+
+// Conta que cai ate 2 min depois da troca e nao volta: pausa o rodizio diario.
+// Queda que se refaz no prazo de GM_RECONEXAO_ESPERA_MS e a reconexao comum.
+async function _crVigiarConta(exec, nome) {
+  try {
+    const ate = Date.now() + CR_VIGIA_MS;
+    let foraDesde = 0;
+    while (foraDesde || Date.now() < ate) {
+      await _crEspera(5000);
+      if (_encerrando) return;
+      if (_gmContas().some(c => c.id === exec.id)) { foraDesde = 0; continue; }
+      foraDesde = foraDesde || Date.now();
+      const deslogada = !!contasExtras.get(contaIdDe(TENANT_PADRAO, exec.id))?.precisaPareamento;
+      if (deslogada || Date.now() - foraDesde >= GM_RECONEXAO_ESPERA_MS) break;
+    }
+    if (!foraDesde) return;
+    const s = _cr();
+    s.pausado = true;
+    s.motivo = exec.id + ' caiu logo depois de trocar o link de ' + nome;
+    _crSalvar();
+    console.warn('[CONVITE-TROCA] rodizio diario PAUSADO: ' + s.motivo);
+    await registrarAlerta({
+      nivel: 'atencao', origem: 'convite-troca', chave: 'convite-queda:' + exec.id,
+      titulo: 'Troca diária de links pausada — ' + exec.id + ' caiu',
+      corpo: '⚠️ *Troca diária de links pausada*\n\nA conta ' + exec.id + ' caiu logo depois de redefinir o link de *' + nome + '*. '
+        + 'O rodízio fica parado até ser retomado. A troca na entrada em massa continua com os outros ticos.',
+    });
+  } catch (e) { console.warn('[CONVITE-TROCA] vigia da conta falhou: ' + e.message); }
+}
+
+function _crGrupos() {
+  const op = grupoOperadorTsp();
+  const adiados = new Set(_fa().passos.filter(p => p.estado === 'pendente' && p.jid && _faAdiado(p)).map(p => p.jid));   // growth-locked
+  return censoAlvos().filter(j => String(j).endsWith('@g.us') && j !== op && !_sg().grupos[j]?.suspenso && !adiados.has(j))
+    .map(jid => ({ jid, nome: NOMES_GRUPOS.get(jid) || null }));
+}
+
+async function _crTick() {
+  if (!_crCfg.diario || _cr.rodando) return;
+  _cr.rodando = true;
+  try {
+    const s = _cr();
+    const parado = diasParado(s, Date.now());
+    if (parado) {
+      s.alertaSemTroca = agoraSP(Date.now()).data;
+      _crSalvar();
+      await registrarAlerta({
+        nivel: 'atencao', origem: 'convite-troca', chave: 'convite-parado',
+        titulo: 'Links de convite sem troca há ' + parado + ' dias',
+        corpo: '⚠️ *Links de convite sem troca há ' + parado + ' dias*\n\nO rodízio diário não conseguiu redefinir o link de nenhum grupo do Tica Promos nesse período. Confira se os ticos estão conectados e são admins dos grupos.',
+      });
+    }
+    if (!s.semeado && _crTicos().length && Date.now() - (_cr.semeouEm || 0) > CR_SEMEAR_MS) {
+      _cr.semeouEm = Date.now();
+      await _crRetratos();                                   // so para conhecer os nomes dos grupos
+      if (semearRodizio(s, _crGrupos(), Date.now()) || s.semeado) _crSalvar();
+    }
+    if (garantirPlano(s, Date.now(), _crCfg.porDia)) _crSalvar();
+    const item = s.pausado ? null : itemDevido(s, Date.now());
+    if (!item) return;
+    // Sem tico no ar ou com outra tarefa de grupos andando: tenta no proximo minuto (ate as 08:00).
+    const fa = _fa();
+    if (!_crTicos().length || _gm().ativo || fa.rodando || (fa.dormirAte && Date.now() < Date.parse(fa.dormirAte))) return;
+    const r = await rodarItemRodizio({ estado: s, item, grupos: _crGrupos(), salvar: _crSalvar,
+      trocar: g => redefinirConviteGrupo(g.jid, { motivo: 'rodizio diario' }) });
+    if (!r.ok) console.warn('[CONVITE-TROCA] rodizio do dia sem troca apos ' + r.tentados + ' grupo(s): ' + (r.motivo || 'nenhum grupo disponivel'));
+  } catch (e) { console.warn('[CONVITE-TROCA] rodada falhou: ' + e.message); }
+  finally { _cr.rodando = false; }
+}
+setTimeout(() => {                       // depois do download do GitHub e das contas conectarem
+  _crTick();
+  setInterval(_crTick, 60 * 1000).unref?.();
+}, 4 * 60 * 1000).unref?.();
+
+function _crResumo() {
+  const s = _cr();
+  const hhmm = (m) => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+  return { ok: true, ligado: _crCfg.diario, porDia: _crCfg.porDia, trocaNaEntradaEmMassa: _crCfg.urgente,
+    pausado: s.pausado, motivo: s.motivo,
+    hoje: s.plano ? { data: s.plano.data, trocas: s.plano.itens.map(i => ({ hora: hhmm(i.minuto), estado: i.estado, em: i.em || null })) } : null,
+    proximos: ordenarRodizio(s, _crGrupos()).slice(0, 5).map(g => ({ ...g, ultimaTroca: s.ultimas[g.jid]?.em || null, ultimaFalha: s.falhas[g.jid] || null })),
+    ultimasTrocas: s.trocas.slice(0, 20),
+    urgentesHoje: { ...urgentesDeHoje(s, Date.now()), tetoDia: URGENTES_POR_DIA, tetoConta: URGENTES_POR_CONTA } };
+}
+app.get('/grupos/convites-rodizio', (req, res) => {
+  if (!_gmSoPadrao(req, res)) return;
+  res.json(_crResumo());
+});
+// Body: { acao: 'retomar' | 'pausar' }. Vale so para o rodizio diario; a urgente segue.
+app.post('/grupos/convites-rodizio', (req, res) => {
+  if (!_gmSoPadrao(req, res)) return;
+  const acao = String(req.body?.acao || '');
+  if (acao !== 'retomar' && acao !== 'pausar') return res.status(400).json({ ok: false, erro: 'acao invalida — use retomar ou pausar' });
+  const s = _cr();
+  s.pausado = acao === 'pausar';
+  s.motivo = s.pausado ? 'pausado pelo operador' : null;
+  if (!s.pausado) s.contarDesde = new Date().toISOString();
+  if (!_crSalvar()) return res.status(500).json({ ok: false, erro: 'nao consegui gravar' });
+  res.json(_crResumo());
+});
 
 // GET /grupos/membros/eventos?jid=&dias=30&limite=500 — leitura crua do ledger.
 app.get('/grupos/membros/eventos', (req, res) => {

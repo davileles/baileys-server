@@ -285,7 +285,11 @@
         "app.get('/nicho-cafe'",
         "function calibrarNichoCafe(",
         "function copiaParaCafe(",
-        "function vigiarEntradaMassa("
+        "function vigiarEntradaMassa(",
+        "function redefinirConviteGrupo(",
+        "app.use('/grupos/convites-rodizio', guardaGestaoGrupos())",
+        "app.get('/grupos/convites-rodizio'",
+        "app.post('/grupos/convites-rodizio'"
       ]
     },
     "radar-awin.js": {
@@ -710,6 +714,15 @@
         "export function criarDetector(",
         "export function julgar(",
         "export function textoAlarme("
+      ]
+    },
+    "rodizio-convites.js": {
+      "minLinhas": 120,
+      "obrigatorio": [
+        "export function garantirPlano(",
+        "export function ordenar(",
+        "export async function rodarItem(",
+        "export function classificarErro("
       ]
     }
   }

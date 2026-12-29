@@ -58,6 +58,8 @@ export const NOMES_SINCRONIZAVEIS = new Set([
   'trafego_conjuntos.json',
   // Retrato por nicho (mesmo timer): crescimento, retencao e verba por nicho.
   'trafego_nichos.json',
+  // Rodizio diario dos links de convite do Tica Promos: datas por grupo, sem convite.
+  'convites_rodizio.json',
   // Ledger de entradas/saidas: desde 17/11/2026 sobe em shards mensais
   // (grupos_membros_log_AAAA-MM.json, RE_NOME_MEMBROS abaixo). O arquivo unico
   // tinha ~9 MB e era reenviado inteiro a cada entrada/saida (1,5 GB em 16 h).

@@ -30,11 +30,11 @@ teste('grupos diferentes nao se somam', () => {
   const d = novo();
   for (let i = 0; i < 9; i++) { d.registrar(G, ['p' + i], T0); assert.equal(d.registrar('b@g.us', ['p' + i], T0), false); }
 });
-teste('resumo desde o inicio da rajada inclui os 90 s seguintes', () => {
+teste('resumo desde o inicio da rajada inclui os 20 s seguintes', () => {
   const d = novo();
   for (let i = 0; i < 10; i++) d.registrar(G, ['p' + i], T0 + i * 33000);          // 0 a 4:57
   for (let i = 10; i < 14; i++) d.registrar(G, ['p' + i], T0 + 5 * MIN + i * 1000);
-  const agora = T0 + 297000 + 90000;
+  const agora = T0 + 297000 + 20000;
   assert.equal(d.resumo(G, agora, T0).total, 14);
   assert.ok(d.resumo(G, agora).total < 14);
 });
@@ -53,17 +53,31 @@ teste('poda por tempo e por tamanho', () => {
   assert.equal(d.guardadas(), 0);
 });
 
-const j = (o) => { const r = julgar(o); assert.ok(r.motivo); return [r.alarme, r.pausar]; };
+const j = (o) => { const r = julgar(o); assert.ok(r.motivo); return [r.alarme, r.pausar, r.trocar]; };
 teste('julgar: todos os ramos e casos reais', () => {
-  assert.deepEqual(j({ total: 13, cliques: 2, gruposJuntos: 1, reconexaoRecente: false }), [true, true]);
-  assert.deepEqual(j({ total: 14, cliques: 14, gruposJuntos: 1, reconexaoRecente: false }), [false, false]);
-  assert.deepEqual(j({ total: 12, cliques: 0, gruposJuntos: 4, reconexaoRecente: true }), [false, false]);
-  assert.deepEqual(j({ total: 12, cliques: 0, gruposJuntos: 4, reconexaoRecente: false }), [true, false]);
-  assert.deepEqual(j({ total: 12, cliques: 0, gruposJuntos: 1, reconexaoRecente: true }), [true, false]);
-  assert.deepEqual(j({ total: 12, cliques: null, gruposJuntos: 1, reconexaoRecente: false }), [true, false]);
-  assert.deepEqual(j({ total: 12, cliques: 6, gruposJuntos: 1, reconexaoRecente: false }), [false, false]);   // metade exata
-  assert.deepEqual(j({ total: 13, cliques: 6, gruposJuntos: 1, reconexaoRecente: false }), [true, true]);
-  assert.deepEqual(j({ total: 12, cliques: 0, gruposJuntos: 2, reconexaoRecente: false }), [true, true]);
+  assert.deepEqual(j({ total: 13, cliques: 2, gruposJuntos: 1, reconexaoRecente: false }), [true, true, true]);
+  assert.deepEqual(j({ total: 14, cliques: 14, gruposJuntos: 1, reconexaoRecente: false }), [false, false, false]);
+  assert.deepEqual(j({ total: 12, cliques: 0, gruposJuntos: 4, reconexaoRecente: true }), [false, false, false]);
+  assert.deepEqual(j({ total: 12, cliques: 0, gruposJuntos: 4, reconexaoRecente: false }), [true, false, true]);
+  assert.deepEqual(j({ total: 12, cliques: null, gruposJuntos: 4, reconexaoRecente: false }), [true, false, false]);
+  assert.deepEqual(j({ total: 12, cliques: 0, gruposJuntos: 1, reconexaoRecente: true }), [true, false, false]);
+  assert.deepEqual(j({ total: 12, cliques: null, gruposJuntos: 1, reconexaoRecente: false }), [true, false, false]);
+  assert.deepEqual(j({ total: 12, cliques: 6, gruposJuntos: 1, reconexaoRecente: false }), [false, false, false]);   // metade exata
+  assert.deepEqual(j({ total: 13, cliques: 6, gruposJuntos: 1, reconexaoRecente: false }), [true, true, true]);
+  assert.deepEqual(j({ total: 12, cliques: 0, gruposJuntos: 2, reconexaoRecente: false }), [true, true, true]);
+});
+teste('texto: cada desfecho da troca do link e a recomendacao certa', () => {
+  const t = (troca) => textoAlarme({ grupo: 'G', total: 12, inicioMs: T0, fimMs: T0 + MIN, cliques: 0, pausa: { tipo: 'unico' }, troca });
+  const pede = /e redefina o link de convite/;
+  assert.match(t({ tipo: 'trocado' }), /Redefini o link de convite: o antigo parou de funcionar\./);
+  assert.match(t({ tipo: 'falhou', motivo: 'motivo y' }), /Tentei redefinir o link e não consegui: motivo y\. Faça pelo WhatsApp agora\./);
+  assert.match(t({ tipo: 'andamento' }), /em andamento/);
+  assert.match(t({ tipo: 'incerto' }), /não confirmou/);
+  assert.match(t({ tipo: 'recente', min: 12 }), /há 12 min/);
+  assert.match(t({ tipo: 'nao', motivo: 'motivo z' }), /Não redefini o link de convite: motivo z\./);
+  for (const tipo of ['trocado', 'incerto', 'recente', 'andamento', 'falhou']) assert.doesNotMatch(t({ tipo }), pede);
+  for (const tipo of ['nao', 'desligada']) assert.match(t({ tipo }), pede);
+  for (const tipo of ['trocado', 'falhou', 'nao']) assert.match(t({ tipo }), /ligue \*Aprovar novos participantes\*/);
 });
 
 const tel = (prefixo, q, tam) => Array.from({ length: q }, (_, i) => prefixo + String(i).padStart(tam - prefixo.length, '9'));
