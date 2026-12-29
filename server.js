@@ -59,6 +59,9 @@ import QRCode from 'qrcode';
 // Traducao de ids da Meta (parametro antigo do gestor) no retrato por conjunto.
 import { conjuntoDoCliqueMeta, criarCarregadorIdsMeta } from './trafego-ids.js';
 import { lerJsonDoRepo as lerJsonDoRepoDados } from './sync-github.js';
+// Alarme de entrada em massa nos grupos do Tica Promos (logica pura).
+import { configEntradaMassa, criarDetector as criarDetectorEntradaMassa,
+         julgar as julgarEntradaMassa, textoAlarme as textoEntradaMassa } from './entrada-massa.js';
 
 // ── RADAR DE MARKETPLACE (Amazon hoje; ML e Shopee entram pelo mesmo pipeline) ─
 import {
@@ -28307,11 +28310,14 @@ function registrarMovimentoMembros(grupo, participantes, acao, autor, fonte = 'p
   const agoraMs = Date.now();
   const ts = new Date(agoraMs).toISOString();
   let novos = 0;
+  const entraram = [];   // so as entradas realmente novas (alarme de entrada em massa)
   for (const p of (participantes || [])) {
     const n = _soNumero(p);
     if (!n) continue;
     const tel = (p && typeof p === 'object') ? _soNumero(p.phoneNumber) : '';
     if (_membrosJaVisto(grupo, [n, tel], acao, agoraMs)) continue;
+    // Sem telefone declarado, `n` so vale como telefone com 10 a 13 digitos (LID tem 14+).
+    if (acao === 'add') entraram.push({ ids: [n, tel].filter(Boolean), tel: tel || (/^\d{10,13}$/.test(n) ? n : null) });
     const ev = { ts, g: grupo, n, a: acao };
     if (tel && tel !== n) ev.tel = tel;
     const por = _soNumero(autor);
@@ -28325,6 +28331,104 @@ function registrarMovimentoMembros(grupo, participantes, acao, autor, fonte = 'p
   salvarMembrosLog();
   console.log('[MEMBROS] ' + acao + ' — ' + novos + ' em '
     + (NOMES_GRUPOS.get(grupo) || grupo) + ' (via ' + fonte + ')');
+  if (acao === 'add') {
+    try { vigiarEntradaMassa(grupo, entraram, agoraMs, _soNumero(autor)); }
+    catch (e) { console.warn('[ENTRADA-MASSA] falha ao vigiar: ' + e.message); }
+  }
+}
+
+// ── ALARME DE ENTRADA EM MASSA (29/12/2026, entrada-massa.js) ────────────────
+// Alguem poe muitos numeros de uma vez no grupo, todos denunciam e o WhatsApp
+// suspende o grupo. Aqui so avisa o operador e, quando o nosso link nao explica
+// o movimento, pede ao proxy para tirar o grupo do rodizio por um tempo.
+// NUNCA remove ninguem e nao consulta nada no WhatsApp.
+const _emCfg = configEntradaMassa();
+const _emDetector = criarDetectorEntradaMassa({ n: _emCfg.n, janelaMs: _emCfg.janelaMs });
+const _emPendentes = new Set();          // jid com avaliacao agendada ou em curso
+const _emUltimoAlarme = new Map();       // jid -> ms
+const EM_ESPERA_MS = 90 * 1000;          // deixa a rajada terminar de chegar
+const EM_REPETE_MS = 60 * 60 * 1000;
+const EM_RECONEXAO_MS = 15 * 60 * 1000;
+const EM_CLIQUES_ANTES_MS = 15 * 60 * 1000;
+
+function vigiarEntradaMassa(grupo, pessoasNovas, agoraMs, por = '') {
+  if (!_emCfg.ligado || !pessoasNovas.length || !ehGrupoTsp(grupo)) return;
+  // Numero da casa pondo gente (inclusao nossa) nao e ataque.
+  if (por && !pessoasNovas.some(p => p.ids.includes(por))
+      && [sock, ...[...contasExtras.values()].map(c => c.sock)].some(s => s && _idsDaContaSock(s).has(por))) return;
+  let atingiu = false;
+  for (const p of pessoasNovas) atingiu = _emDetector.registrar(grupo, p.ids, agoraMs, p.tel) || atingiu;
+  if (!atingiu || _emPendentes.has(grupo)) return;
+  if (agoraMs - (_emUltimoAlarme.get(grupo) || 0) < EM_REPETE_MS) return;
+  const inicioMs = _emDetector.resumo(grupo, agoraMs).inicioMs;
+  _emPendentes.add(grupo);
+  setTimeout(() => {
+    avaliarEntradaMassa(grupo, inicioMs)
+      .catch(e => console.warn('[ENTRADA-MASSA] falha ao avaliar: ' + e.message))
+      .finally(() => _emPendentes.delete(grupo));
+  }, EM_ESPERA_MS).unref?.();
+}
+
+// Boot ou reabertura da principal. As contas extras do Baileys nao guardam a
+// hora em que abriram, e o conectadoEm do wa-envio nao serve: ele zera a cada
+// renovacao do cache de aparelhos, varias vezes por hora, sem queda nenhuma.
+function _emReconexaoRecente() {
+  return process.uptime() * 1000 < EM_RECONEXAO_MS || Date.now() - _abertoEm < EM_RECONEXAO_MS;
+}
+
+// Cliques do nosso link que foram para o grupo; null = nao deu para ler.
+async function _emCliques(grupo, deMs, ateMs) {
+  try {
+    const r = await fetch(CDV_PROXY_URL + '/gg/cliques?dias=2', { signal: AbortSignal.timeout(30000) });
+    const d = await r.json();
+    if (!d || !d.ok || !Array.isArray(d.eventos)) return null;
+    return d.eventos.filter(e => {
+      const t = Date.parse(e.em);
+      return e.jid === grupo && t >= deMs && t <= ateMs;
+    }).length;
+  } catch (e) { console.warn('[ENTRADA-MASSA] cliques indisponiveis: ' + e.message); return null; }
+}
+
+// Pede ao proxy para tirar o grupo do rodizio. Devolve o desfecho para o texto.
+async function _emPausar(grupo) {
+  try {
+    const r = await fetch(CDV_PROXY_URL + '/gg/pausar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CDV-Op': process.env.CAMPANHAS_KEY || '' },
+      body: JSON.stringify({ jid: grupo, minutos: _emCfg.pausaMin, motivo: 'entrada em massa' }),
+      signal: AbortSignal.timeout(15000),
+    });
+    // 404 sem JSON = a rota nao existe no proxy, e nao "grupo fora do rodizio".
+    const d = await r.json();
+    if (r.status === 404) return { tipo: 'fora' };
+    if (!r.ok || !d.ok) throw new Error('proxy respondeu ' + r.status);
+    if (!(d.pausado || []).length) return { tipo: 'unico' };
+    return { tipo: 'pausado', ate: d.pausadoAte };
+  } catch (e) { console.warn('[ENTRADA-MASSA] pausa no rodizio falhou: ' + e.message); return { tipo: 'falhou' }; }
+}
+
+async function avaliarEntradaMassa(grupo, inicioMs) {
+  const agora = Date.now();
+  const nome = NOMES_GRUPOS.get(grupo) || grupo;
+  const r = _emDetector.resumo(grupo, agora, inicioMs);
+  if (!r.total) return;
+  const gruposJuntos = _emDetector.gruposComMovimento(6, agora, inicioMs);
+  const reconexaoRecente = _emReconexaoRecente();
+  const cliques = await _emCliques(grupo, r.inicioMs - EM_CLIQUES_ANTES_MS, agora);
+  const v = julgarEntradaMassa({ total: r.total, cliques, gruposJuntos, reconexaoRecente });
+  console.log('[ENTRADA-MASSA] ' + nome + ' — ' + r.total + ' entrada(s) em '
+    + Math.round((r.fimMs - r.inicioMs) / 1000) + ' s, cliques: ' + (cliques ?? '?')
+    + ', grupos juntos: ' + gruposJuntos + ', reconexao recente: ' + (reconexaoRecente ? 'sim' : 'nao')
+    + ' -> ' + (v.alarme ? 'ALARME' + (v.pausar ? ' + pausa' : '') : 'sem alarme') + ' (' + v.motivo + ')');
+  if (!v.alarme) return;
+  _emUltimoAlarme.set(grupo, agora);
+  const pausa = !v.pausar ? { tipo: 'nao', motivo: v.motivo }
+    : _emCfg.pausaMin > 0 ? await _emPausar(grupo) : { tipo: 'desligada' };
+  await registrarAlerta({
+    nivel: 'atencao', origem: 'entrada-massa', chave: 'entrada-massa:' + grupo, janelaMs: EM_REPETE_MS,
+    titulo: 'Entrada em massa — ' + nome + ' (' + r.total + ' pessoas)',
+    corpo: textoEntradaMassa({ grupo: nome, ...r, cliques, pausa }),
+  });
 }
 
 // GET /grupos/membros/eventos?jid=&dias=30&limite=500 — leitura crua do ledger.

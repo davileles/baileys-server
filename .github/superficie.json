@@ -284,7 +284,8 @@
         "app.post('/afiliados/sessoes'",
         "app.get('/nicho-cafe'",
         "function calibrarNichoCafe(",
-        "function copiaParaCafe("
+        "function copiaParaCafe(",
+        "function vigiarEntradaMassa("
       ]
     },
     "radar-awin.js": {
@@ -701,6 +702,14 @@
         "export function ehProdutoDoNichoCafe(",
         "export function termoCafeDoTitulo(",
         "export const TERMOS_CAFE"
+      ]
+    },
+    "entrada-massa.js": {
+      "minLinhas": 100,
+      "obrigatorio": [
+        "export function criarDetector(",
+        "export function julgar(",
+        "export function textoAlarme("
       ]
     }
   }
