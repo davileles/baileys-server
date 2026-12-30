@@ -222,6 +222,9 @@
         "function shieldEntradaBloqueada",
         "function shieldDdiBloqueado",
         "function shieldVarrerDdi",
+        "function _shieldRegistrarAntigos",
+        "function _shieldTickPendentes",
+        "function _shieldAnotarPendente",
         "function guardaGestaoGrupos",
         "app.use('/grupos-gestao', guardaGestaoGrupos())",
         "function sgMarcarSuspensao",
@@ -695,6 +698,15 @@
       "obrigatorio": [
         "export async function avisarRenovacaoCdv(",
         "function respostaRenovacao("
+      ]
+    },
+    "ddi-estrangeiro.js": {
+      "minLinhas": 80,
+      "obrigatorio": [
+        "export function ddiDoTelefone(",
+        "export function ehEstrangeiro(",
+        "export function proximaTentativa(",
+        "export function textoAvisoEstrangeiro("
       ]
     },
     "nicho-cafe.js": {

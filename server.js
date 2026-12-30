@@ -305,6 +305,9 @@ import { iniciarNotasShopee, estadoNotasShopee, tarefaParaExtensao, pedirRelator
 import { diagnosticoComissaoShopee } from './notas-shopee-diag.js';
 import { atenderLongPollPaginasAmazon, registrarResultadoPaginaAmazon, estadoPaginasAmazon } from './paginas-amazon.js';
 import { registrarSessoes, estadoSessoes } from './sessoes-afiliados.js';
+// Regra "so Brasil" do Shield (logica pura: DDI, pais, textos e espera).
+import { ddiDoTelefone, ehEstrangeiro, proximaTentativa, textoAvisoEstrangeiro,
+  textoEstrangeiroResolvido, textoLembreteEstrangeiro } from './ddi-estrangeiro.js';
 import { iniciarPaginasMl, pedirPaginaMl, atenderLongPollPaginasMl, registrarResultadoPaginaMl, estadoPaginasMl, configurarAvisosPaginasMl, testarVerificacaoMl, zerarContagemPaginasMl } from './paginas-ml.js';
 
 // URL usada para testar a validade do token do painel de afiliados. Fica em
@@ -16989,11 +16992,17 @@ const SHIELD_TIPOS_POSTAGEM = ['conversation', 'extendedTextMessage', 'imageMess
   'documentMessage', 'stickerMessage', 'contactMessage', 'contactsArrayMessage', 'locationMessage', 'liveLocationMessage',
   'pollCreationMessage', 'pollCreationMessageV2', 'pollCreationMessageV3', 'groupInviteMessage', 'buttonsMessage', 'listMessage',
   'templateMessage', 'interactiveMessage', 'eventMessage', 'productMessage', 'orderMessage', 'albumMessage'];
-const SHIELD_INTRUSO_PADRAO = { ativo: true, modo: 'protect', tetoDia: 60, varrerOutrosGrupos: true, ddisBloqueados: ['57'] };
+// soBrasil: barra na entrada todo telefone que nao seja +55. removerAntigos: tira
+// tambem os estrangeiros que ja estavam nos grupos (so com OK do Davi).
+const SHIELD_INTRUSO_PADRAO = { ativo: true, modo: 'protect', tetoDia: 60, varrerOutrosGrupos: true, ddisBloqueados: ['57'], soBrasil: true, removerAntigos: false };
+const _ehObjeto = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 function _shieldIntrusoCfg() {
   const s = _shieldCarregar();
   s.intruso = { ...SHIELD_INTRUSO_PADRAO, ...(s.intruso || {}) };
   if (!Array.isArray(s.listaBloqueio)) s.listaBloqueio = [];
+  if (!Array.isArray(s.estrangeirosLiberados)) s.estrangeirosLiberados = [];   // telefones com excecao
+  if (!_ehObjeto(s.estrangeirosAntigos)) s.estrangeirosAntigos = {};           // jid -> { em, tels, lids }
+  if (!_ehObjeto(s.ddiPendentes)) s.ddiPendentes = {};                         // 'jid|tel' -> remocao que falhou
   return s.intruso;
 }
 // Tipo da postagem (desembrulha efemera/visualizacao unica/documento com legenda); null = nao e postagem.
@@ -17057,9 +17066,11 @@ async function _shieldExecutorDoGrupo(jid, ids) {
   const pref = (s.executores || []).map(x => String(x).toLowerCase());
   const ord = (c) => { const i = pref.indexOf(c.id.toLowerCase()); return i === -1 ? 99 : i; };
   cands.sort((a, b) => ord(a) - ord(b));
+  let lidos = 0;
   for (const cnd of cands) {
     try {
       const md = (await _gmRetrato(cnd.sock, false))[jid];
+      lidos++;
       if (!md) continue;
       const eu = _gmEuNoGrupo(cnd.sock, md);
       if (!eu?.admin) continue;
@@ -17067,31 +17078,40 @@ async function _shieldExecutorDoGrupo(jid, ids) {
       return { exec: cnd, part: p };
     } catch (e) {}
   }
-  return { exec: null, part: null };
+  const motivo = !cands.length ? 'nenhum tico conectado'
+    : lidos < cands.length ? 'nenhum tico conseguiu agir (leitura dos grupos falhou em ' + (cands.length - lidos) + ' conta(s))'
+      : 'nenhum tico e admin deste grupo';
+  return { exec: null, part: null, motivo: motivo + (s.permitirPrincipal ? '' : ' (principal nao permitida)') };
 }
 // Apaga (opcional), remove e bloqueia. Devolve o que fez.
-async function _shieldExpulsar(jid, ids, { msgKey = null, alvoId = null, bloquear = true } = {}) {
+// tentarSemVer: manda remover mesmo sem achar a pessoa no retrato do grupo (ele pode
+// lista-la so por LID e o evento trazer so o telefone); quem confirma a ausencia e o 404.
+async function _shieldExpulsar(jid, ids, { msgKey = null, alvoId = null, bloquear = true, tentarSemVer = false } = {}) {
   const s = _shieldCarregar();
-  if (!_shieldContarAcao()) return { por: null, feitos: 'teto diario de acoes do Shield atingido — nada feito' };
-  const { exec, part } = await _shieldExecutorDoGrupo(jid, ids);
-  if (!exec) return { por: null, feitos: 'nenhuma conta nossa e admin deste grupo' + (s.permitirPrincipal ? '' : ' (principal nao permitida)') };
+  const { exec, part, motivo } = await _shieldExecutorDoGrupo(jid, ids);
+  if (!exec) return { por: null, feitos: motivo, semExecutor: true };
+  // A cota so e gasta com conta para agir: sem tico no ar, tentar de novo nao consome o teto.
+  if (!_shieldContarAcao()) return { por: null, feitos: 'teto diario de acoes do Shield atingido — nada feito', teto: true };
   const alvo = part?.id || alvoId;
   const feitos = [];
   if (msgKey?.id && s.apagarMensagem !== false) {
     try { await exec.sock.sendMessage(jid, { delete: { remoteJid: jid, id: msgKey.id, participant: msgKey.participant, fromMe: false } }); feitos.push('apagou'); }
     catch (e) { feitos.push('apagar falhou: ' + e.message); }
   }
-  if (alvo && (part || msgKey)) {
+  if (alvo && (part || msgKey || tentarSemVer)) {
     try {
       const r = await exec.sock.groupParticipantsUpdate(jid, [alvo], 'remove');
-      const removeu = String(r?.[0]?.status || '') === '200';
-      feitos.push(removeu ? 'removeu' : 'remover status ' + (r?.[0]?.status || '?'));
+      const status = String(r?.[0]?.status || '');
+      const removeu = status === '200';
+      feitos.push(removeu ? 'removeu'
+        : tentarSemVer && !part && status === '404' ? 'ja nao estava no grupo'
+          : 'remover status ' + (status || '?'));
       if (removeu) sgGrupoVivo(jid, 'remoção feita', exec.id);
     } catch (e) {
       feitos.push('remover falhou: ' + e.message);
       if (sgErroDeSuspensao(e.message)) sgMarcarSuspensao(jid, true, { fonte: 'erro', detalhe: e.message, conta: exec.id });
     }
-  } else feitos.push('ja nao estava no grupo');
+  } else feitos.push(tentarSemVer ? 'nao achei a pessoa na lista do grupo' : 'ja nao estava no grupo');
   if (bloquear && alvo) {
     try { await exec.sock.updateBlockStatus(alvo, 'block'); feitos.push('bloqueou'); }
     catch (e) { feitos.push('bloquear falhou: ' + e.message); }
@@ -17189,15 +17209,75 @@ async function shieldIntruso(msg, contaId, sockDe) {
 // Numero de DDI bloqueado (padrao +57) nao fica em grupo do Tica Promos: sai na
 // entrada e entra na lista de bloqueio. A regra so vale para TELEFONE. O LID
 // (...@lid) e um numero opaco que pode comecar com 57 — nunca passa por aqui.
+//
+// Desde 29/12/2026 (soBrasil, ligado por padrao) TODO telefone que nao seja +55 e
+// barrado na entrada, com aviso ao operador a cada entrada. Remocao que falha vai
+// para ddiPendentes e e tentada de novo a cada 5 min (_shieldTickPendentes): em
+// 28/12 um +57 ficou 22 h num grupo porque os ticos estavam fora do ar. Quem ja
+// estava nos grupos fica em estrangeirosAntigos e so sai com removerAntigos.
+// Excecao por numero: estrangeirosLiberados.
+//
+// DDI da lista explicita (ddisBloqueados), sem olhar excecao nem soBrasil.
+function _shieldDdiProibido(tel) {
+  const d = String(tel || '').replace(/\D/g, '');
+  if (d.length < 8 || d.length > 15) return null;
+  return (_shieldIntrusoCfg().ddisBloqueados || []).find(x => d.startsWith(x)) || null;
+}
+// DDI pelo qual este telefone e barrado; null = pode ficar.
 function shieldDdiBloqueado(tel) {
   const d = String(tel || '').replace(/\D/g, '');
-  if (d.length < 10 || d.length > 15) return null;
-  return (_shieldIntrusoCfg().ddisBloqueados || []).find(x => d.startsWith(x)) || null;
+  const cfg = _shieldIntrusoCfg();
+  if (!d || _shieldCarregar().estrangeirosLiberados.includes(d)) return null;
+  if (cfg.soBrasil !== false && ehEstrangeiro(d)) return ddiDoTelefone(d);
+  return _shieldDdiProibido(d);
+}
+function _shieldTemRegraDdi(cfg) { return cfg.soBrasil !== false || !!cfg.ddisBloqueados?.length; }
+function _shieldMotivoDdi(tel, ddi) {
+  return _shieldDdiProibido(tel) ? 'DDI +' + ddi + ' proibido' : 'estrangeiro (DDI +' + ddi + ')';
+}
+// 'removeu' e o unico verbo de sucesso; "remover falhou"/"remover status" nao casam.
+function _shieldRemocaoOk(r) { return /\bremoveu\b|ja nao estava/.test(String(r?.feitos || '')); }
+function _shieldResultadoLegivel(r) {
+  if (!_shieldRemocaoOk(r)) return r.feitos;
+  return /ja nao estava/.test(r.feitos) ? 'já não estava no grupo quando o sistema foi remover' : 'removido' + (r.por ? ' por ' + r.por : '');
+}
+// Poe uma acao na fila unica do Shield e espera o resultado (nunca rejeita).
+function _shieldNaFila(fn) {
+  return new Promise(ok => {
+    _shieldFila = _shieldFila.then(fn).then(ok, e => ok({ por: null, feitos: 'falhou: ' + e.message }));
+  });
+}
+// Tira alguem do registro de quem ja estava no grupo (saiu e voltou, ou foi removido).
+function _shieldEsquecerAntigo(jid, ids) {
+  _shieldIntrusoCfg();
+  const a = _shieldCarregar().estrangeirosAntigos[jid];
+  if (!a) return;
+  const set = new Set(ids.filter(Boolean));
+  const tels = (a.tels || []).filter(t => !set.has(t)), lids = (a.lids || []).filter(l => !set.has(l));
+  if (tels.length === (a.tels || []).length && lids.length === (a.lids || []).length) return;
+  a.tels = tels; a.lids = lids;
+  _shieldSalvar();
+}
+// Remocao que falhou: guarda para nova tentativa. Sem conta no ar e teto diario
+// nao contam como tentativa. Teto atingido so volta a andar em 1 h.
+function _shieldAnotarPendente(jid, { tel, ids, alvoId = null, antigo = false }, r) {
+  _shieldIntrusoCfg();
+  const pend = _shieldCarregar().ddiPendentes;
+  const k = jid + '|' + tel, agora = Date.now();
+  const p = pend[k] || (pend[k] = { jid, tel, ids: [], alvoId: null, desde: agora, tentativas: 0, avisadoEm: agora });
+  p.ids = [...new Set([...p.ids, ...ids, tel].filter(Boolean))];
+  p.alvoId = alvoId || p.alvoId;
+  p.antigo = antigo;
+  if (!r.semExecutor && !r.teto) p.tentativas++;
+  p.proxima = r.teto ? agora + 3600e3 : proximaTentativa({ semExecutor: !!r.semExecutor, tentativas: p.tentativas, agora });
+  p.ultimo = { em: new Date(agora).toISOString(), por: r.por || null, feitos: r.feitos };
+  _shieldSalvar();
+  return p;
 }
 // Telefone que veio no proprio participante (objeto ou jid em texto); null se so ha LID.
 function _shieldTelDireto(p) {
   const o = (p && typeof p === 'object') ? p : { id: p };
-  if (/^\+?\d{10,15}$/.test(String(o.phoneNumber || ''))) return _gmDigitos(o.phoneNumber);
+  if (/^\+?\d{8,15}$/.test(String(o.phoneNumber || ''))) return _gmDigitos(o.phoneNumber);
   for (const v of [o.phoneNumber, o.jid, o.id]) if (/@(s\.whatsapp\.net|c\.us)$/.test(String(v || ''))) return _gmDigitos(v);
   return null;
 }
@@ -17210,22 +17290,38 @@ function _shieldAnotarRemocao(b, jid, r, extra = {}) {
 }
 // Entrada em grupo do Tica Promos de quem esta na lista (ou tem DDI proibido): remove na hora.
 const _shieldEntradasVistas = new Map();   // grupo|id -> ts (varias contas veem o mesmo evento)
-function _shieldTirarNaEntrada(jid, b, { ids, alvoId, apelido }) {
+function _shieldTirarNaEntrada(jid, b, { ids, alvoId, apelido, tel = null }) {
+  const telefone = b.tel || tel;
+  _shieldEsquecerAntigo(jid, [...b.ids, ...ids, telefone]);   // saiu e voltou: a varredura nao o protege mais
   const chave = jid + '|' + b.ids[0];
   if ((_shieldEntradasVistas.get(chave) || 0) > Date.now() - SHIELD_DEDUP_MS) return;
   _shieldEntradasVistas.set(chave, Date.now());
   const nome = NOMES_GRUPOS.get(jid) || jid;
-  const ddi = shieldDdiBloqueado(b.tel);
+  const ddi = shieldDdiBloqueado(telefone);
+  const todos = [...new Set([...b.ids, ...ids])];
   _shieldFila = _shieldFila.then(async () => {
     await new Promise(r => setTimeout(r, 4000));   // o retrato do grupo precisa ver a entrada
     _gmInvalidarRetratos();
-    const r = await _shieldExpulsar(jid, [...new Set([...b.ids, ...ids])], { alvoId, bloquear: false });
+    let r;
+    try { r = await _shieldExpulsar(jid, todos, { alvoId, bloquear: false, tentarSemVer: !!ddi }); }
+    catch (e) { r = { por: null, feitos: 'falhou: ' + e.message }; }
     _shieldAnotarRemocao(b, jid, r, { reentrada: true });
-    console.log('[SHIELD] ' + (ddi ? 'DDI +' + ddi + ' proibido: ' : 'Lista de bloqueio: ') + (b.tel || b.ids[0]) + ' entrou em ' + nome + ' (visto por ' + apelido + ') · ' + r.feitos);
+    console.log('[SHIELD] ' + (ddi ? 'Estrangeiro (+' + ddi + '): ' : 'Lista de bloqueio: ') + (telefone || b.ids[0]) + ' entrou em ' + nome + ' (visto por ' + apelido + ') · ' + r.feitos);
+    if (ddi) {
+      const removido = _shieldRemocaoOk(r);
+      if (removido) delete _shieldCarregar().ddiPendentes[jid + '|' + telefone];
+      else _shieldAnotarPendente(jid, { tel: telefone, ids: todos, alvoId }, r).avisadoEm = Date.now();
+      _shieldSalvar();
+      // janelaMs 0: a repeticao ja foi filtrada acima, e todo estrangeiro que entra gera aviso.
+      registrarAlerta({ nivel: 'atencao', origem: 'shield', chave: 'shield:reentrada:' + chave, janelaMs: 0,
+        titulo: (removido ? '🛡 Shield · estrangeiro removido de ' : '🚨 Shield · estrangeiro nao removido de ') + nome,
+        corpo: textoAvisoEstrangeiro({ tel: telefone, grupo: nome, removido, detalhe: _shieldResultadoLegivel(r), novaTentativa: !removido && !r.teto }) }).catch(() => {});
+      return;
+    }
     registrarAlerta({ nivel: 'atencao', origem: 'shield', chave: 'shield:reentrada:' + chave, janelaMs: SHIELD_DEDUP_MS,
-      titulo: '🛡 Shield · ' + (ddi ? 'DDI +' + ddi + ' (proibido)' : 'bloqueado') + ' entrou em ' + nome,
-      corpo: '🛡 *Shield — ' + (ddi ? 'número com DDI proibido (+' + ddi + ')' : 'número da lista de bloqueio') + ' entrou em grupo*\n\nGrupo: ' + nome
-        + '\nNúmero: ' + (b.tel ? '+' + b.tel : b.ids[0]) + '\nResultado: ' + r.feitos }).catch(() => {});
+      titulo: '🛡 Shield · bloqueado entrou em ' + nome,
+      corpo: '🛡 *Shield — número da lista de bloqueio entrou em grupo*\n\nGrupo: ' + nome
+        + '\nNúmero: ' + (telefone ? '+' + telefone : b.ids[0]) + '\nResultado: ' + r.feitos }).catch(() => {});
   }).catch(e => console.warn('[SHIELD] reentrada: ' + e.message));
 }
 // Metadata fresca de um grupo, repartida entre entradas proximas: rajada de
@@ -17266,8 +17362,8 @@ async function _shieldEntradaDdi(apelido, s, jid, p, ids) {
     const md = (await _gmRetrato(s, false))[jid];
     if ((md?.participants || []).some(x => x.admin && _gmIdsParticipante(x).some(n => n === tel || ids.includes(n)))) return;
   } catch (e) {}
-  const b = shieldPorNaLista([tel, ...ids], { tel, motivo: 'DDI +' + ddi + ' proibido', grupo: jid, nome: NOMES_GRUPOS.get(jid) || null });
-  _shieldTirarNaEntrada(jid, b, { ids, alvoId: (p && typeof p === 'object') ? p.id : p, apelido });
+  const b = shieldPorNaLista([tel, ...ids], { tel, motivo: _shieldMotivoDdi(tel, ddi), grupo: jid, nome: NOMES_GRUPOS.get(jid) || null });
+  _shieldTirarNaEntrada(jid, b, { ids, alvoId: (p && typeof p === 'object') ? p.id : p, apelido, tel });
 }
 function shieldEntradaBloqueada(apelido, s, u) {
   try {
@@ -17278,67 +17374,196 @@ function shieldEntradaBloqueada(apelido, s, u) {
     for (const p of (u.participants || [])) {
       const ids = _shieldIdsDoEvento(p);
       if (!ids.length) continue;
+      _shieldEsquecerAntigo(u.id, ids);
       const b = shieldNaLista(ids);
-      if (b) { _shieldTirarNaEntrada(u.id, b, { ids, alvoId: (p && typeof p === 'object') ? p.id : p, apelido }); continue; }
+      if (b) { _shieldTirarNaEntrada(u.id, b, { ids, alvoId: (p && typeof p === 'object') ? p.id : p, apelido, tel: _shieldTelDireto(p) }); continue; }
       // Assincrono: resolver o telefone nao pode segurar o handler do evento.
-      if (cfg.ddisBloqueados?.length) _shieldEntradaDdi(apelido, s, u.id, p, ids).catch(e => console.warn('[SHIELD] DDI na entrada: ' + e.message));
+      if (_shieldTemRegraDdi(cfg)) _shieldEntradaDdi(apelido, s, u.id, p, ids).catch(e => console.warn('[SHIELD] DDI na entrada: ' + e.message));
     }
   } catch (e) { console.warn('[SHIELD] Erro no evento de entrada:', e.message); }
 }
 // Varredura de seguranca: pega quem entrou com o servidor fora do ar ou cujo
 // telefone nao foi resolvido na hora. Le o retrato em cache dos grupos.
 const SHIELD_DDI_MAX_RODADA = 10;
-const SHIELD_DDI_REPETIR_MS = 24 * 3600e3;   // remocao que falhou: so tenta de novo no dia seguinte
+// Quem JA estava nos grupos quando a regra "so Brasil" chegou: a primeira leitura
+// de cada grupo so anota (nao remove nem avisa) e a varredura pula essas pessoas
+// ate removerAntigos ser ligado. Participante cujo telefone nao foi resolvido
+// entra em `lids`: se o telefone aparecer depois, ele nao vira "recem-chegado".
+async function _shieldRegistrarAntigos(retratos = null) {
+  _shieldIntrusoCfg();
+  const s = _shieldCarregar();
+  const faltam = censoAlvos().filter(jid => !s.estrangeirosAntigos[jid] && shieldModoDe(jid) !== 'off');
+  if (!faltam.length) return 0;
+  const lidos = retratos || await _gmRetratos(false);
+  let grupos = 0, total = 0, semTelefone = 0;
+  for (const jid of faltam) {
+    const md = _gmMeta(lidos, jid);
+    if (!md?.participants?.length) continue;   // lista vazia nao vale como leitura
+    const membros = await _gmParticipantesDe(lidos, jid, md);
+    if (s.estrangeirosAntigos[jid]) continue;   // outra passada registrou durante a espera
+    const tels = new Set(), lids = new Set();
+    for (const m of membros) {
+      if (m.conta) continue;
+      const lid = m.lid || _gmDigitos(m.id);
+      if (!m.telefone) { if (lid) lids.add(lid); continue; }
+      if (!ehEstrangeiro(m.telefone) || _shieldDdiProibido(m.telefone) || s.ddiPendentes[jid + '|' + m.telefone]) continue;
+      // Na lista de bloqueio nao e antigo — salvo se foi so barrado como
+      // estrangeiro na entrada de OUTRO grupo: neste aqui ele ja estava.
+      const b = shieldNaLista([m.telefone, lid]);
+      if (b && !(/^estrangeiro /.test(b.motivo || '') && b.grupo !== jid)) continue;
+      tels.add(m.telefone);
+    }
+    s.estrangeirosAntigos[jid] = { em: new Date().toISOString(), tels: [...tels], lids: [...lids] };
+    grupos++; total += tels.size; semTelefone += lids.size;
+  }
+  if (grupos) {
+    _shieldSalvar();
+    console.log('[SHIELD] Estrangeiros que ja estavam nos grupos: ' + total + ' em ' + grupos + ' grupo(s), preservados'
+      + (semTelefone ? ' (+' + semTelefone + ' sem telefone resolvido)' : '') + '. Faltam ' + (faltam.length - grupos) + ' grupo(s) para ler.');
+  }
+  return grupos;
+}
 async function shieldVarrerDdi() {
   const cfg = _shieldIntrusoCfg();
-  if (shieldVarrerDdi.rodando || !cfg.ativo || cfg.modo !== 'protect' || !cfg.ddisBloqueados?.length) return null;
+  if (shieldVarrerDdi.rodando || !cfg.ativo || cfg.modo !== 'protect' || !_shieldTemRegraDdi(cfg)) return null;
   shieldVarrerDdi.rodando = true;
-  const removidos = [], falhas = [];
+  let removidos = 0, falhas = 0;
+  const antigosOk = [], antigosFalha = [];
   try {
     const s = _shieldCarregar();
-    const agora = Date.now();
-    s.ddiFalhas = Object.fromEntries(Object.entries(s.ddiFalhas || {}).filter(([, t]) => agora - t < SHIELD_DDI_REPETIR_MS));
+    delete s.ddiFalhas;   // substituida por ddiPendentes
     const retratos = await _gmRetratos(false);
+    await _shieldRegistrarAntigos(retratos);
     let tentativas = 0;
     fora: for (const jid of censoAlvos()) {
       if (shieldModoDe(jid) === 'off' || _sg().grupos[jid]?.suspenso) continue;
       const md = _gmMeta(retratos, jid);
       if (!md) continue;
       const nome = NOMES_GRUPOS.get(jid) || md.subject || jid;
-      for (const m of await _gmParticipantesDe(retratos, jid, md)) {
+      const membros = await _gmParticipantesDe(retratos, jid, md);
+      const ant = s.estrangeirosAntigos[jid] || null;
+      // Antigo sem telefone na primeira leitura e que agora tem: passa para `tels`.
+      if (ant?.lids?.length) {
+        const lids = new Set(ant.lids), antes = lids.size;
+        for (const m of membros) {
+          if (!m.telefone || !lids.delete(m.lid || _gmDigitos(m.id))) continue;
+          if (ehEstrangeiro(m.telefone) && !ant.tels.includes(m.telefone)) ant.tels.push(m.telefone);
+        }
+        if (lids.size !== antes) { ant.lids = [...lids]; _shieldSalvar(); }
+      }
+      for (const m of membros) {
         const ddi = shieldDdiBloqueado(m.telefone);
         if (!ddi || m.admin || m.conta) continue;
         const ids = [m.telefone, m.lid, _gmDigitos(m.id)].filter(Boolean);
-        if (_shieldEhDaCasa(ids) || s.ddiFalhas[jid + '|' + m.telefone]) continue;
+        if (_shieldEhDaCasa(ids) || s.ddiPendentes[jid + '|' + m.telefone]) continue;
+        // Sem registro do grupo, ninguem e tratado como recem-chegado.
+        const antigo = !ant || ant.tels.includes(m.telefone);
+        if (antigo && cfg.removerAntigos !== true && !_shieldDdiProibido(m.telefone)) continue;
         if (tentativas >= SHIELD_DDI_MAX_RODADA) break fora;
         tentativas++;
-        const b = shieldPorNaLista(ids, { tel: m.telefone, motivo: 'DDI +' + ddi + ' proibido', grupo: jid, nome });
-        const r = await new Promise(ok => {
-          _shieldFila = _shieldFila.then(() => _shieldExpulsar(jid, b.ids, { alvoId: m.id, bloquear: false }))
-            .then(ok, e => ok({ por: null, feitos: 'falhou: ' + e.message }));
-        });
-        if (/teto diario/.test(r.feitos)) { console.warn('[SHIELD] Varredura de DDI parou: ' + r.feitos); break fora; }
-        const ok = /\bremoveu\b|ja nao estava/.test(r.feitos);
-        if (!ok) s.ddiFalhas[jid + '|' + m.telefone] = Date.now();
-        (ok ? removidos : falhas).push('+' + m.telefone + ' em ' + nome + (ok ? '' : ' (' + r.feitos + ')'));
+        const b = shieldPorNaLista(ids, { tel: m.telefone, motivo: _shieldMotivoDdi(m.telefone, ddi), grupo: jid, nome });
+        const r = await _shieldNaFila(() => _shieldExpulsar(jid, b.ids, { alvoId: m.id, bloquear: false }));
+        const ok = _shieldRemocaoOk(r);
+        if (r.teto && antigo) { console.warn('[SHIELD] Varredura de DDI parou: ' + r.feitos); break fora; }
+        if (ok) { removidos++; _shieldEsquecerAntigo(jid, ids); }
+        else { falhas++; _shieldAnotarPendente(jid, { tel: m.telefone, ids: b.ids, alvoId: m.id, antigo }, r); }
         _shieldAnotarRemocao(b, jid, r, { varredura: true });
         console.log('[SHIELD] Varredura DDI +' + ddi + ': ' + m.telefone + ' em ' + nome + ' · ' + r.feitos);
+        if (antigo) (ok ? antigosOk : antigosFalha).push('+' + m.telefone + ' em ' + nome + (ok ? '' : ' (' + r.feitos + ')'));
+        else if (!/ja nao estava/.test(r.feitos)) {   // ja saiu (removido na entrada, por exemplo): nada a avisar
+          registrarAlerta({ nivel: 'atencao', origem: 'shield', chave: 'shield:varredura-ddi:' + jid + '|' + m.telefone, janelaMs: 0,
+            titulo: (ok ? '🛡 Shield · estrangeiro removido de ' : '🚨 Shield · estrangeiro nao removido de ') + nome,
+            corpo: textoAvisoEstrangeiro({ tel: m.telefone, grupo: nome, removido: ok, detalhe: _shieldResultadoLegivel(r), novaTentativa: !ok && !r.teto, viaVarredura: true }) }).catch(() => {});
+        }
+        if (r.teto) { console.warn('[SHIELD] Varredura de DDI parou: ' + r.feitos); break fora; }
         if (_sg().grupos[jid]?.suspenso) break;   // a propria remocao revelou a suspensao
       }
     }
-    if (removidos.length || falhas.length) {
+    // Quem ja estava nos grupos sai em lote: um resumo por rodada, nao um aviso por pessoa.
+    if (antigosOk.length || antigosFalha.length) {
       registrarAlerta({ nivel: 'atencao', origem: 'shield', chave: 'shield:varredura-ddi', janelaMs: 0,
-        titulo: '🛡 Shield · DDI proibido: ' + removidos.length + ' removido(s), ' + falhas.length + ' falha(s)',
-        corpo: '🛡 *Shield — varredura de DDI proibido*' + (removidos.length ? '\n\nRemovidos:\n• ' + removidos.join('\n• ') : '')
-          + (falhas.length ? '\n\nNão consegui remover:\n• ' + falhas.join('\n• ') : '') }).catch(() => {});
+        titulo: '🛡 Shield · estrangeiros que ja estavam nos grupos: ' + antigosOk.length + ' removido(s), ' + antigosFalha.length + ' falha(s)',
+        corpo: '🛡 *Shield — estrangeiros que já estavam nos grupos*' + (antigosOk.length ? '\n\nRemovidos:\n• ' + antigosOk.join('\n• ') : '')
+          + (antigosFalha.length ? '\n\nNão consegui remover (sigo tentando):\n• ' + antigosFalha.join('\n• ') : '') }).catch(() => {});
     }
-    return { removidos: removidos.length, falhas: falhas.length };
+    return { removidos, falhas };
   } finally { shieldVarrerDdi.rodando = false; }
 }
 function _shieldTickDdi() {
   const h = horaSP();
   if (h >= 8 && h < 22) shieldVarrerDdi().catch(e => console.warn('[SHIELD] Varredura de DDI falhou: ' + e.message));
+  // Fora da janela so anota quem ja estava (nao remove): grupo que nao foi lido no boot.
+  else _shieldRegistrarAntigos().catch(e => console.warn('[SHIELD] Registro de antigos falhou: ' + e.message));
 }
+// Novas tentativas de remocao que falhou, a qualquer hora do dia.
+const SHIELD_PEND_POR_TICK = 5;
+const SHIELD_PEND_LEMBRETE_MS = 6 * 3600e3;
+const SHIELD_PEND_VALIDADE_MS = 7 * 86400e3;
+async function _shieldTickPendentes() {
+  const cfg = _shieldIntrusoCfg();
+  if (_shieldTickPendentes.rodando || !cfg.ativo || cfg.modo !== 'protect') return;
+  const s = _shieldCarregar();
+  if (!Object.keys(s.ddiPendentes).length) return;
+  _shieldTickPendentes.rodando = true;
+  try {
+    const agora = Date.now();
+    let saiu = false;
+    for (const [k, p] of Object.entries(s.ddiPendentes)) {
+      const liberado = !shieldDdiBloqueado(p.tel) || (p.antigo && cfg.removerAntigos !== true && !_shieldDdiProibido(p.tel));
+      if (!liberado && agora - p.desde <= SHIELD_PEND_VALIDADE_MS) continue;
+      delete s.ddiPendentes[k]; saiu = true;
+      console.log('[SHIELD] Pendente retirado da fila (' + (liberado ? 'liberado' : 'mais de 7 dias') + '): ' + p.tel);
+    }
+    if (saiu) _shieldSalvar();
+    const alvos = censoAlvos();
+    const vencidos = Object.entries(s.ddiPendentes)
+      .filter(([, p]) => p.proxima <= agora && alvos.includes(p.jid) && shieldModoDe(p.jid) !== 'off' && !_sg().grupos[p.jid]?.suspenso)
+      .sort((a, b) => a[1].proxima - b[1].proxima).slice(0, SHIELD_PEND_POR_TICK);
+    if (!vencidos.length) return;
+    _gmInvalidarRetratos();   // "ja nao estava no grupo" so vale com retrato fresco
+    for (const [k, p] of vencidos) {
+      const r = await _shieldNaFila(async () => {
+        if (s.ddiPendentes[k] !== p || !shieldDdiBloqueado(p.tel)) return null;   // liberado durante a espera
+        const { part } = await _shieldExecutorDoGrupo(p.jid, p.ids);
+        if (part?.admin) return { admin: true };   // virou admin: fica
+        return _shieldExpulsar(p.jid, p.ids, { alvoId: p.alvoId, bloquear: false, tentarSemVer: true });
+      });
+      if (!r || s.ddiPendentes[k] !== p) continue;
+      const nome = NOMES_GRUPOS.get(p.jid) || p.jid;
+      if (r.admin) {
+        delete s.ddiPendentes[k]; _shieldSalvar();
+        console.log('[SHIELD] Pendente retirado da fila (e admin): ' + p.tel + ' em ' + nome);
+        continue;
+      }
+      const esperaMs = Date.now() - p.desde;
+      if (_shieldRemocaoOk(r)) {
+        delete s.ddiPendentes[k];
+        _shieldEsquecerAntigo(p.jid, p.ids);
+        const b = shieldNaLista(p.ids);
+        if (b) _shieldAnotarRemocao(b, p.jid, r, { novaTentativa: true });
+        _shieldSalvar();
+        console.log('[SHIELD] Nova tentativa: ' + p.tel + ' em ' + nome + ' · ' + r.feitos);
+        registrarAlerta({ nivel: 'atencao', origem: 'shield', chave: 'shield:pendente-ok:' + k, janelaMs: 0,
+          titulo: '✅ Shield · estrangeiro fora de ' + nome,
+          corpo: textoEstrangeiroResolvido({ tel: p.tel, grupo: nome, jaNaoEstava: /ja nao estava/.test(r.feitos), esperaMs }) }).catch(() => {});
+        continue;
+      }
+      _shieldAnotarPendente(p.jid, p, r);
+      console.warn('[SHIELD] Nova tentativa falhou: ' + p.tel + ' em ' + nome + ' · ' + r.feitos);
+      if (Date.now() - p.avisadoEm >= SHIELD_PEND_LEMBRETE_MS) {
+        p.avisadoEm = Date.now(); _shieldSalvar();
+        registrarAlerta({ nivel: 'atencao', origem: 'shield', chave: 'shield:pendente:' + k, janelaMs: 0,
+          titulo: '🚨 Shield · estrangeiro ainda em ' + nome,
+          corpo: textoLembreteEstrangeiro({ tel: p.tel, grupo: nome, detalhe: r.feitos, esperaMs }) }).catch(() => {});
+      }
+    }
+  } finally { _shieldTickPendentes.rodando = false; }
+}
+setTimeout(() => { _shieldRegistrarAntigos().catch(e => console.warn('[SHIELD] Registro de antigos falhou: ' + e.message)); }, 3 * 60e3).unref?.();
+setTimeout(() => {
+  const rodar = () => _shieldTickPendentes().catch(e => console.warn('[SHIELD] Novas tentativas falharam: ' + e.message));
+  rodar(); setInterval(rodar, 60e3).unref?.();
+}, 5 * 60e3).unref?.();
 setTimeout(() => { _shieldTickDdi(); setInterval(_shieldTickDdi, 3600e3).unref?.(); }, 10 * 60e3).unref?.();
 // ── FILA DE COMANDOS DE GRUPOS (23/12/2026) ──────────────────────────────────
 // Desde 23/12 as rotas de gestao de grupos exigem login, e a sessao de trabalho
@@ -17357,8 +17582,9 @@ const CG_INTERVALO_MS = 90 * 1000;
 const CG_VALIDADE_MS = 24 * 3600 * 1000;
 const CG_MAX_POR_RODADA = 5;
 const CG_MAX_RESULTADOS = 200;
-const CG_ACOES = new Set(['bloquear-numero', 'desbloquear-numero', 'ddi-proibir', 'ddi-liberar', 'remover-de-grupo']);
-const CG_ACOES_REMOVEM = new Set(['bloquear-numero', 'ddi-proibir', 'remover-de-grupo']);
+const CG_ACOES = new Set(['bloquear-numero', 'desbloquear-numero', 'ddi-proibir', 'ddi-liberar', 'remover-de-grupo',
+  'estrangeiro-liberar', 'estrangeiro-desliberar', 'estrangeiros-remover-antigos']);
+const CG_ACOES_REMOVEM = new Set(['bloquear-numero', 'ddi-proibir', 'remover-de-grupo', 'estrangeiros-remover-antigos']);
 let _cg = null;
 let _cgUltimoAvisoLeitura = 0;
 const _cgAvisados = new Set();   // ids ja avisados no log (id invalido ou aguardando conta)
@@ -17439,7 +17665,8 @@ async function _cgExecutar(c) {
     if (c.acao === 'ddi-liberar') {
       cfg.ddisBloqueados = (cfg.ddisBloqueados || []).filter(x => x !== ddi);
       _shieldSalvar();
-      return { ok: true, detalhe: 'DDI +' + ddi + ' liberado', dados: { ddisBloqueados: cfg.ddisBloqueados } };
+      return { ok: true, detalhe: 'DDI +' + ddi + ' liberado' + (cfg.soBrasil !== false
+        ? ' da lista de DDIs, mas segue barrado na entrada pela regra so Brasil (excecao por numero: estrangeiro-liberar)' : ''), dados: { ddisBloqueados: cfg.ddisBloqueados } };
     }
     cfg.ddisBloqueados = [...new Set([...(cfg.ddisBloqueados || []), ddi])].slice(0, 50);
     _shieldSalvar();
@@ -17451,6 +17678,40 @@ async function _cgExecutar(c) {
         + '; segue de hora em hora';
     }
     return { ok: true, detalhe, dados: { ddisBloqueados: cfg.ddisBloqueados } };
+  }
+  if (c.acao === 'estrangeiro-liberar' || c.acao === 'estrangeiro-desliberar') {
+    const num = _cgNumero(c.numero, 8, 15);
+    if (!num) return NUMERO_INVALIDO;
+    if (!ehEstrangeiro(num)) return { ok: false, detalhe: 'numero do Brasil — a regra de estrangeiro nao se aplica' };
+    _shieldIntrusoCfg();
+    const s = _shieldCarregar();
+    if (c.acao === 'estrangeiro-desliberar') {
+      const antes = s.estrangeirosLiberados.length;
+      s.estrangeirosLiberados = s.estrangeirosLiberados.filter(x => x !== num);
+      _shieldSalvar();
+      return { ok: true, detalhe: antes > s.estrangeirosLiberados.length ? '+' + num + ' voltou a ser barrado' : '+' + num + ' nao estava liberado' };
+    }
+    s.estrangeirosLiberados = [...new Set([...s.estrangeirosLiberados, num])];
+    const antes = s.listaBloqueio.length;
+    s.listaBloqueio = s.listaBloqueio.filter(x => !(x.ids || []).includes(num) && x.tel !== num);
+    let pendentes = 0;
+    for (const [k, p] of Object.entries(s.ddiPendentes)) if (p.tel === num) { delete s.ddiPendentes[k]; pendentes++; }
+    _shieldSalvar();
+    return { ok: true, detalhe: '+' + num + ' liberado nos grupos; saiu da lista de bloqueio: ' + (antes - s.listaBloqueio.length)
+      + '; remocoes pendentes canceladas: ' + pendentes };
+  }
+  if (c.acao === 'estrangeiros-remover-antigos') {
+    const cfg = _shieldIntrusoCfg();
+    cfg.removerAntigos = true;
+    _shieldSalvar();
+    let detalhe = 'remocao dos estrangeiros que ja estavam nos grupos ligada; varredura na proxima janela (8h-22h)';
+    if (horaSP() >= 8 && horaSP() < 22) {
+      const v = await shieldVarrerDdi();
+      detalhe = 'remocao dos estrangeiros que ja estavam nos grupos ligada; varredura agora: '
+        + (v ? v.removidos + ' removido(s), ' + v.falhas + ' falha(s)' : 'nao rodou (ja em andamento ou Shield em observe)')
+        + '; segue de hora em hora, ate ' + SHIELD_DDI_MAX_RODADA + ' por rodada';
+    }
+    return { ok: true, detalhe };
   }
   if (c.acao === 'remover-de-grupo') {
     const jid = typeof c.jid === 'string' ? c.jid.trim() : '';
@@ -17526,7 +17787,10 @@ app.get('/shield/comandos', (req, res) => res.json({ ok: true, ativo: process.en
 app.get('/shield/lista-bloqueio', (req, res) => {
   _shieldIntrusoCfg();
   const s = _shieldCarregar();
-  res.json({ ok: true, intruso: s.intruso, acoesDia: s.acoesDia || null, total: s.listaBloqueio.length, lista: s.listaBloqueio.slice(0, 500) });
+  const estrangeiros = { pendentes: Object.keys(s.ddiPendentes).length,
+    antigos: Object.values(s.estrangeirosAntigos).reduce((n, g) => n + (g.tels || []).length, 0),
+    liberados: s.estrangeirosLiberados.length };
+  res.json({ ok: true, intruso: s.intruso, acoesDia: s.acoesDia || null, estrangeiros, total: s.listaBloqueio.length, lista: s.listaBloqueio.slice(0, 500) });
 });
 // POST /shield/lista-bloqueio {numero, acao:'add'|'remover', motivo?}
 app.post('/shield/lista-bloqueio', (req, res) => {
@@ -17544,13 +17808,15 @@ app.post('/shield/lista-bloqueio', (req, res) => {
   _shieldFila = _shieldFila.then(() => _shieldVarrerOutrosGrupos(reg, null)).catch(() => {});
   res.json({ ok: true, item: reg });
 });
-// POST /shield/intruso/config {ativo?, modo?:'protect'|'observe', tetoDia?, varrerOutrosGrupos?, ddisBloqueados?:['57']}
+// POST /shield/intruso/config {ativo?, modo?:'protect'|'observe', tetoDia?, varrerOutrosGrupos?, ddisBloqueados?:['57'], soBrasil?, removerAntigos?}
 app.post('/shield/intruso/config', (req, res) => {
   const cfg = _shieldIntrusoCfg(); const b = req.body || {};
   if (typeof b.ativo === 'boolean') cfg.ativo = b.ativo;
   if (b.modo === 'protect' || b.modo === 'observe') cfg.modo = b.modo;
   if (Number.isFinite(+b.tetoDia) && +b.tetoDia >= 0) cfg.tetoDia = Math.min(500, +b.tetoDia);
   if (typeof b.varrerOutrosGrupos === 'boolean') cfg.varrerOutrosGrupos = b.varrerOutrosGrupos;
+  if (typeof b.soBrasil === 'boolean') cfg.soBrasil = b.soBrasil;
+  if (typeof b.removerAntigos === 'boolean') cfg.removerAntigos = b.removerAntigos;
   // DDIs proibidos (so digitos, 1 a 4); 55 nunca entra; lista vazia desliga.
   if (Array.isArray(b.ddisBloqueados)) {
     cfg.ddisBloqueados = [...new Set(b.ddisBloqueados.map(x => String(x).trim()).filter(x => /^[1-9]\d{0,3}$/.test(x) && !x.startsWith('55') && x !== '5'))].slice(0, 50);
