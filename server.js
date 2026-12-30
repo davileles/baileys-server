@@ -17574,6 +17574,11 @@ setTimeout(() => { _shieldTickDdi(); setInterval(_shieldTickDdi, 3600e3).unref?.
 // Lista fechada de acoes (CG_ACOES); cada id executa uma vez e vale 24 h.
 // Remocao sai so pelos ticos, via Shield (nunca pela principal), e respeita o
 // teto diario do Shield. Sem tico conectado, o comando espera a proxima rodada.
+// 30/12/2026 — numeros e fila lenta de adesao, sem abrir o painel:
+//   numeros-trocar {de, para:[...], jids?}: passa os grupos de `de` para quem de
+//     `para` ja e admin (ou membro, em grupo aberto); espera enquanto alguma conta de `para` nao puder enviar.
+//   fila-adesao-adicionar {alvo, jids:[...], gruposPorDia?, fase?}
+//   fila-adesao-controle {op:'pausar'|'retomar'|'limpar'|'status', motivo?}
 // Kill switch: COMANDOS_GRUPOS=0.
 const CG_ARQUIVO_ENTRADA = 'tsp/comandos_grupos.json';
 const CG_RESULTADO_NOME = 'comandos_grupos_resultado.json';
@@ -17583,7 +17588,8 @@ const CG_VALIDADE_MS = 24 * 3600 * 1000;
 const CG_MAX_POR_RODADA = 5;
 const CG_MAX_RESULTADOS = 200;
 const CG_ACOES = new Set(['bloquear-numero', 'desbloquear-numero', 'ddi-proibir', 'ddi-liberar', 'remover-de-grupo',
-  'estrangeiro-liberar', 'estrangeiro-desliberar', 'estrangeiros-remover-antigos']);
+  'estrangeiro-liberar', 'estrangeiro-desliberar', 'estrangeiros-remover-antigos',
+  'numeros-trocar', 'fila-adesao-adicionar', 'fila-adesao-controle']);
 const CG_ACOES_REMOVEM = new Set(['bloquear-numero', 'ddi-proibir', 'remover-de-grupo', 'estrangeiros-remover-antigos']);
 let _cg = null;
 let _cgUltimoAvisoLeitura = 0;
@@ -17621,8 +17627,130 @@ function _cgAvisarUmaVez(chave, texto) {
   _cgAvisados.add(chave);
   console.warn('[COMANDOS] ' + texto);
 }
+const _cgEhTico = (v) => typeof v === 'string' && /^tico-\d+$/.test(v);
+const _cgEhGrupo = (v) => typeof v === 'string' && v.endsWith('@g.us');
+// null = campos validos; senao, o motivo da recusa.
+function _cgNumerosTrocarErro(c) {
+  if (!_cgEhTico(c.de)) return 'campo "de" invalido — use tico-NN';
+  if (!Array.isArray(c.para) || !c.para.length || c.para.length > 5 || !c.para.every(_cgEhTico)) return 'campo "para" invalido — 1 a 5 contas tico-NN';
+  if (new Set(c.para).size !== c.para.length) return 'campo "para" com conta repetida';
+  if (c.para.includes(c.de)) return 'campo "para" nao pode conter a conta de origem';
+  if (c.jids !== undefined && (!Array.isArray(c.jids) || !c.jids.length || !c.jids.every(_cgEhGrupo))) return 'campo "jids" invalido — lista de grupos (...@g.us)';
+  return null;
+}
+// Conta de destino que ainda nao pode enviar: o comando espera. Comando invalido nao espera.
+function _cgNumerosTrocarEspera(c) {
+  if (_cgNumerosTrocarErro(c)) return null;
+  const vivas = new Set(_gmContas().map(x => x.id));
+  for (const conta of c.para) {
+    const motivo = vivas.has(conta) ? _faAtribuicaoPronta(conta) : 'a conta nao esta conectada';
+    if (motivo) return conta + ': ' + motivo;
+  }
+  return null;
+}
+// Passa os grupos da conta `de` para as contas `para` que conseguem enviar neles:
+// admin primeiro; sem admin, membro, se o grupo nao for so-admins.
+async function _cgNumerosTrocar(c) {
+  const erro = _cgNumerosTrocarErro(c);
+  if (erro) return { ok: false, detalhe: erro };
+  const retratos = await _gmRetratos(true);
+  // Daqui ate gravar nao pode haver await: outra escrita no mapa se perderia.
+  const novo = { ...numerosGrupo().mapa };
+  const so = c.jids ? new Set(c.jids) : null;
+  // 2 = admin; 1 = membro de grupo aberto; 0 = nao envia (ou metadata ausente).
+  const papel = (conta, jid) => {
+    const r = retratos.find(x => x.id === conta);
+    const eu = r?.mapa[jid] ? _gmEuNoGrupo(r.sock, r.mapa[jid]) : null;
+    if (eu?.admin) return 2;
+    return eu && r.mapa[jid].announce === false ? 1 : 0;
+  };
+  const carga = {};
+  for (const conta of Object.values(novo)) carga[conta] = (carga[conta] || 0) + 1;
+  const trocados = [], mantidos = [], semAdmin = [];
+  for (const jid of Object.keys(novo).filter(j => novo[j] === c.de && (!so || so.has(j)))) {
+    const nome = NOMES_GRUPOS.get(jid) || null;
+    if (papel(c.de, jid)) { mantidos.push({ jid, nome }); continue; }
+    const para = c.para.filter(x => papel(x, jid))
+      .sort((a, b) => (papel(b, jid) - papel(a, jid)) || ((carga[a] || 0) - (carga[b] || 0)))[0];   // empate: ordem de `para`
+    if (!para) { semAdmin.push({ jid, nome }); continue; }
+    novo[jid] = para;
+    carga[c.de]--;
+    carga[para] = (carga[para] || 0) + 1;
+    trocados.push({ jid, nome, para });
+  }
+  if (trocados.length) salvarNumerosGrupo({ mapa: novo });
+  console.log('[COMANDOS] numeros-trocar ' + c.de + ' → ' + c.para.join(', ') + ': ' + trocados.length + ' trocado(s)');
+  return { ok: !semAdmin.length,
+    detalhe: c.de + ': ' + trocados.length + ' grupo(s) trocado(s), ' + mantidos.length + ' mantido(s) (a conta ainda envia neles), '
+      + semAdmin.length + ' em que nenhuma de ' + c.para.join(', ') + ' pode enviar' + (semAdmin.length ? ' (seguem com ' + c.de + ')' : ''),
+    dados: { trocados, mantidos, semAdmin, carga } };
+}
+// Copias, nao referencias: o resultado fica em memoria e nao pode mudar depois.
+function _cgFilaResumo() {
+  const r = _faResumo();
+  return { total: r.total, pendentes: r.pendentes, feitos: r.feitos, pulados: r.pulados, falhas: r.falhas,
+    pausado: r.pausado, motivo: r.motivo, proximaEm: r.proximaEm, dormirAte: r.dormirAte,
+    hoje: { ...r.hoje }, hojePorAlvo: { ...r.hojePorAlvo }, tetoAlvo: { ...r.tetoAlvo },
+    proximos: r.passos.filter(p => p.estado === 'pendente' && !_faAdiado(p)).slice(0, 6)
+      .map(p => ({ tipo: p.tipo, alvo: p.alvo, nome: p.nome, ultimaEspera: p.ultimaEspera })),
+    ultimos: r.passos.filter(p => p.em).sort((a, b) => Date.parse(b.em) - Date.parse(a.em)).slice(0, 6)
+      .map(p => ({ tipo: p.tipo, alvo: p.alvo, nome: p.nome, em: p.em, estado: p.estado, detalhe: p.detalhe })) };
+}
+function _cgFilaSituacao() {
+  const s = _fa();
+  return s.pausado ? 'fila PAUSADA (' + (s.motivo || 'sem motivo') + ')' : 'fila ativa';
+}
+// Poe a conta-alvo na fila lenta: inclusao + admin em cada grupo, no ritmo pedido.
+// Os passos nunca permitem a principal, e fila pausada continua pausada.
+function _cgFilaAdicionar(c) {
+  const { alvo, jids } = c;
+  if (!_cgEhTico(alvo)) return { ok: false, detalhe: 'campo "alvo" invalido — use tico-NN' };
+  if (!Array.isArray(jids) || !jids.length || jids.length > 60) return { ok: false, detalhe: 'campo "jids" invalido — 1 a 60 grupos' };
+  if (new Set(jids).size !== jids.length) return { ok: false, detalhe: 'campo "jids" com grupo repetido' };
+  const conhecidos = new Set([...censoAlvos(), ...Object.keys(numerosGrupo().mapa)]);
+  const ruim = jids.find(j => !_cgEhGrupo(j) || !conhecidos.has(j));
+  if (ruim !== undefined) return { ok: false, detalhe: 'grupo invalido ou fora dos nossos: ' + String(ruim).slice(0, 60) };
+  const porDia = c.gruposPorDia ?? 2;
+  if (!Number.isInteger(porDia) || porDia < 1 || porDia > 5) return { ok: false, detalhe: 'campo "gruposPorDia" invalido — inteiro de 1 a 5' };
+  if (c.fase != null && (typeof c.fase !== 'string' || c.fase.length > 40)) return { ok: false, detalhe: 'campo "fase" invalido — texto de ate 40 caracteres' };
+
+  const s = _fa();
+  s.tetoAlvo[alvo] = porDia * 2;   // inclusao + admin
+  const comPendente = new Set(s.passos.filter(p => p.estado === 'pendente' && p.alvo === alvo).map(p => p.jid));
+  const novos = jids.filter(j => !comPendente.has(j));
+  for (const jid of novos) {
+    for (const tipo of ['add', 'promote']) {
+      s.passos.push({ id: 'fa-' + Date.now().toString(36) + '-' + s.passos.length, tipo, alvo,
+        jid, link: null, nome: NOMES_GRUPOS.get(jid) || null, fase: c.fase || null,
+        permitePrincipal: false, atribuir: tipo === 'promote' ? alvo : null, estado: 'pendente' });
+    }
+  }
+  // Conta recriada: a atribuicao antiga impediria a nova quando ela virar admin.
+  const pedidos = new Set(jids);
+  s.atribuicoes = s.atribuicoes.filter(a => !(a.conta === alvo && pedidos.has(a.jid)));
+  s.relatorioFinal = false;
+  _faSalvar();
+  // Timer futuro em curso fica: comando novo nao encurta a pausa entre acoes.
+  const agendado = _fa.timer && s.proximaEm && Date.parse(s.proximaEm) > Date.now();
+  if (!s.pausado && !s.rodando && !agendado) _faAgendar(1000);
+  return { ok: true, detalhe: alvo + ': ' + novos.length + ' grupo(s) na fila de adesao, ' + (jids.length - novos.length)
+    + ' ja pendente(s); ate ' + porDia + ' grupo(s) por dia; ' + _cgFilaSituacao(), dados: _cgFilaResumo() };
+}
+// Mesma semantica das acoes de POST /grupos-gestao/fila-lenta.
+function _cgFilaControle(c) {
+  const s = _fa();
+  if (c.op === 'pausar') { _faPausar(String(c.motivo || 'pausada pela fila de comandos').slice(0, 200)); clearTimeout(_fa.timer); }
+  else if (c.op === 'retomar') { s.pausado = false; s.motivo = null; s.dormirAte = null; _faSalvar(); _faAgendar(1000); }
+  else if (c.op === 'limpar') { s.passos = s.passos.filter(p => p.estado !== 'pendente'); _faSalvar(); }
+  else if (c.op !== 'status') return { ok: false, detalhe: 'campo "op" invalido — pausar, retomar, limpar ou status' };
+  const dados = _cgFilaResumo();
+  return { ok: true, detalhe: c.op + ': ' + _cgFilaSituacao() + ', ' + dados.pendentes + ' passo(s) pendente(s)', dados };
+}
 // Executa um comando ja validado. Devolve { ok, detalhe, dados? }.
 async function _cgExecutar(c) {
+  if (c.acao === 'numeros-trocar') return _cgNumerosTrocar(c);
+  if (c.acao === 'fila-adesao-adicionar') return _cgFilaAdicionar(c);
+  if (c.acao === 'fila-adesao-controle') return _cgFilaControle(c);
   const NUMERO_INVALIDO = { ok: false, detalhe: 'numero invalido — informe com DDI e DDD' };
   if (c.acao === 'bloquear-numero') {
     const numero = _cgNumero(c.numero, 10, 15);
@@ -17754,13 +17882,16 @@ async function processarComandosGrupos() {
       }
       if (feitos.has(id)) continue;
       const acao = String(c.acao || '').slice(0, 40);
-      let r;
+      let r, espera;
       if (!CG_ACOES.has(c.acao)) r = { ok: false, detalhe: 'acao desconhecida' };
       else if (!_cgComandoVigente(c, Date.now())) r = { ok: false, detalhe: 'comando vencido ou sem criadoEm valido (validade de 24 h)' };
       else if (CG_ACOES_REMOVEM.has(c.acao) && _gaCandidatosExecutor(TENANT_PADRAO, '__shield__')
         .filter(x => x.id !== 'principal' || _shieldCarregar().permitirPrincipal).length === 0) {   // mesmo filtro do _shieldExecutorDoGrupo
         _cgAvisarUmaVez('espera:' + id, '#' + id + ' aguardando conta conectada');
         continue;   // sem resultado: tenta de novo na proxima rodada, ate vencer
+      } else if (c.acao === 'numeros-trocar' && (espera = _cgNumerosTrocarEspera(c))) {
+        _cgAvisarUmaVez('espera:' + id, '#' + id + ' aguardando conta de destino — ' + espera);
+        continue;
       } else {
         try { r = await _cgExecutar(c); }
         catch (e) { r = { ok: false, detalhe: 'erro: ' + e.message }; }
@@ -19082,11 +19213,12 @@ function _fa() {
     let est = null;
     try { if (existsSync(FA_PATH)) est = JSON.parse(readFileSync(FA_PATH, 'utf-8')); } catch (e) { est = null; }
     _fa.s = Object.assign({ passos: [], pausado: false, motivo: null, proximaEm: null, dormirAte: null,
-      contagem: { data: null, porConta: {}, porAlvo: {} }, ultimaAcaoPorConta: {}, atribuicoes: [],
+      contagem: { data: null, porConta: {}, porAlvo: {} }, ultimaAcaoPorConta: {}, atribuicoes: [], tetoAlvo: {},
       criadoEm: new Date().toISOString() }, est || {});
     if (!_fa.s.contagem.porAlvo) _fa.s.contagem.porAlvo = {};
     if (!_fa.s.ultimaAcaoPorConta) _fa.s.ultimaAcaoPorConta = {};
     if (!Array.isArray(_fa.s.atribuicoes)) _fa.s.atribuicoes = [];
+    if (!_fa.s.tetoAlvo || typeof _fa.s.tetoAlvo !== 'object' || Array.isArray(_fa.s.tetoAlvo)) _fa.s.tetoAlvo = {};
     // Migracao: falha "growth-locked" antiga vira pendente adiada, e a pausa
     // falsa por esse motivo (lida como suspensao ate 29/11/2026) e desfeita.
     for (const p of _fa.s.passos) {
@@ -19123,6 +19255,12 @@ function _faContarAlvo(alvo) {
   const pa = _fa().contagem.porAlvo;
   if (alvo) pa[alvo] = (pa[alvo] || 0) + 1;
   return pa;
+}
+// Teto diario de acoes sobre a conta-alvo: o proprio dela (tetoAlvo, posto pelo
+// comando fila-adesao-adicionar) so pode baixar o geral.
+function _faTetoAlvo(alvo) {
+  const t = _fa().tetoAlvo[alvo];
+  return typeof t === 'number' && t > 0 ? Math.min(FA_MAX_ALVO_DIA, t) : FA_MAX_ALVO_DIA;
 }
 function _faCabeHoje(id) {
   const usados = _faContar(null)[id] || 0;
@@ -19248,7 +19386,8 @@ function _faAgendar(ms) {
 async function _faExecutar(p, retratos) {
   const alvo = retratos.find(r => r.id === p.alvo);
   if (!alvo) return { esperar: 'a conta ' + p.alvo + ' nao esta conectada' };
-  if ((_faContarAlvo(null)[p.alvo] || 0) >= FA_MAX_ALVO_DIA) return { esperar: 'a conta ' + p.alvo + ' ja recebeu ' + FA_MAX_ALVO_DIA + ' acoes hoje (teto do alvo)' };
+  const tetoAlvo = _faTetoAlvo(p.alvo);
+  if ((_faContarAlvo(null)[p.alvo] || 0) >= tetoAlvo) return { esperar: 'a conta ' + p.alvo + ' ja recebeu ' + tetoAlvo + ' acoes hoje (teto do alvo)' };
 
   if (p.tipo === 'convite') {
     const code = _faCodigoDoLink(p.link);
@@ -19387,6 +19526,7 @@ function _faResumo() {
     pausado: s.pausado, motivo: s.motivo, proximaEm: s.proximaEm, dormirAte: s.dormirAte, rodando: !!s.rodando,
     hoje: _faContar(null), hojePorAlvo: _faContarAlvo(null),
     tetos: { principal: FA_MAX_PRINCIPAL_DIA, tico: FA_MAX_TICO_DIA, alvo: FA_MAX_ALVO_DIA, descansoExecMin: FA_DESCANSO_EXEC_MS / 60e3 },
+    tetoAlvo: s.tetoAlvo,
     pausaMin: FA_PAUSA_MS.map(x => x / 60e3), janela: FA_JANELA_H,
     atribuicoes: s.atribuicoes, passos: s.passos };
 }
